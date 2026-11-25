@@ -6,11 +6,21 @@ import os
 from dataclasses import dataclass, field
 
 
-def find_ffmpeg() -> str:
-    """找一个能用的 ffmpeg.exe。优先级：环境变量 > PATH > 常见安装位置。"""
+def find_ffmpeg(base: str = '') -> str:
+    """找一个能用的 ffmpeg.exe。
+
+    优先级：环境变量 EYE_FFMPEG > 工具目录下的 bin/ffmpeg.exe > PATH > 常见安装位置。
+    把 ffmpeg.exe 直接丢进 eye_tool/bin/ 就能用，不用配环境变量——
+    拷给别人时这一条最省事（对方不一定愿意动 PATH）。
+    """
     env = os.environ.get('EYE_FFMPEG')
     if env and os.path.isfile(env):
         return env
+    root = base or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for cand in (os.path.join(root, 'bin', 'ffmpeg.exe'),
+                 os.path.join(root, 'ffmpeg.exe')):
+        if os.path.isfile(cand):
+            return cand
     from shutil import which
     hit = which('ffmpeg')
     if hit:

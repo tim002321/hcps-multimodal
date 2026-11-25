@@ -506,6 +506,20 @@ class Window(QtWidgets.QMainWindow):
             w.writerows(self.worker.rows)
         self.status.setText('CSV: ' + os.path.basename(path))
 
+    def keyPressEvent(self, ev):
+        """空格 开始/停止，S 截图，Q 退出（文档里承诺过，之前没接上）。"""
+        key = ev.key()
+        if key == QtCore.Qt.Key_Space:
+            self.toggle()
+            return
+        if key == QtCore.Qt.Key_S:
+            self.snapshot()
+            return
+        if key in (QtCore.Qt.Key_Q, QtCore.Qt.Key_Escape):
+            self.close()
+            return
+        super().keyPressEvent(ev)
+
     def closeEvent(self, ev):
         if self.worker:
             self.worker.stop()

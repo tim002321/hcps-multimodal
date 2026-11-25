@@ -81,3 +81,10 @@ eye_tool/out/
 # 界面里选的摄像头/分辨率（本机偏好，换电脑没意义）
 eye_tool/out/camera_prefs.json
 AAAwindows_code/data/camera_prefs.json
+
+# 眼动工具的人脸检测模型：2.4MB 二进制、且 InsightFace 原模型限非商用，
+# 不放进公开仓库；分发包（zip）里会带上，别人解压即可用
+eye_tool/models/*.onnx
+
+# 分发包（本地打包产物）
+eye_tool_眼动分析工具_*.zip

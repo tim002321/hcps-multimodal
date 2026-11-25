@@ -1,6 +1,11 @@
 @echo off
-rem Launch the eye analysis GUI (eye_tool) with the project venv.
-rem venv python is required: it has mediapipe / onnxruntime / PyQt5 / pyqtgraph.
+rem Eye analysis tool launcher.
+rem Priority: .venv (portable install) > project venv > python on PATH.
 cd /d "%~dp0"
-"%~dp0..\shifeiyuantwo\Scripts\python.exe" run_gui.py %*
+set "PY="
+if exist "%~dp0.venv\Scripts\python.exe" set "PY=%~dp0.venv\Scripts\python.exe"
+if not defined PY if exist "%~dp0..\shifeiyuantwo\Scripts\python.exe" set "PY=%~dp0..\shifeiyuantwo\Scripts\python.exe"
+if not defined PY set "PY=python"
+echo [eye_tool] python: %PY%
+"%PY%" run_gui.py %*
 if errorlevel 1 pause
