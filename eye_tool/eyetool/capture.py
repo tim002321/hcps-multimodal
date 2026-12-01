@@ -42,6 +42,7 @@ class FfmpegCapture:
         self.mode = (getattr(params, 'pipe', 'mjpeg') or 'mjpeg').lower()
         self.channels = 1 if self.mode == 'gray' else 3
         self.color = self.mode != 'gray'
+        self.note = ''            # 传输方式被迫改变时的说明（给界面/日志用）
         self.device = params.device
         self._resolve_device()
 
@@ -62,15 +63,24 @@ class FfmpegCapture:
             self.device, names[0], ' / '.join(names)), flush=True)
         self.device = names[0]
 
-    def _cmd(self):
-        head = [
-            self.p.ffmpeg, '-hide_banner', '-loglevel', 'error',
-            '-f', 'dshow',
-            '-vcodec', 'mjpeg',
-            '-video_size', '{}x{}'.format(self.p.width, self.p.height),
-            '-framerate', str(self.p.fps),
-            '-i', 'video={}'.format(self.device),
-        ]
+    def _cmd(self, simple: bool = False):
+        """拼 ffmpeg 命令。
+
+        `-vcodec` 在 dshow 下指的是**输入像素格式**，不是输出编码。
+        原来无条件写 `-vcodec mjpeg`，遇到只支持 yuyv422 的笔记本内置摄像头
+        就会 “Could not set video options / I/O error”——设备名明明是对的。
+        现在只在本机确实支持 MJPG 时才要求 mjpeg，否则让 ffmpeg 用设备原生格式。
+
+        simple=True 用于降级重试：不指定分辨率与帧率，让设备用默认模式，
+        先保证能出画面（实际分辨率从帧尺寸反推）。
+        """
+        head = [self.p.ffmpeg, '-hide_banner', '-loglevel', 'error', '-f', 'dshow']
+        if self.mode == 'mjpeg':
+            head += ['-vcodec', 'mjpeg']
+        if not simple:
+            head += ['-video_size', '{}x{}'.format(self.p.width, self.p.height),
+                     '-framerate', str(self.p.fps)]
+        head += ['-i', 'video={}'.format(self.device)]
         if self.mode == 'mjpeg':
             # 直接把摄像头的 MJPG 码流透传出来（-c:v copy 不重编码）：
             # 1080p60 只有 3.5 MB/s，比灰度 rawvideo 的 102 MB/s 还省，
@@ -80,7 +90,39 @@ class FfmpegCapture:
         pix = 'gray' if self.mode == 'gray' else 'bgr24'
         return head + ['-f', 'rawvideo', '-pix_fmt', pix, '-']
 
-    def start(self):
+    def _choose_transport(self) -> None:
+        """按设备真实支持的像素格式决定走 MJPG 透传还是 rawvideo。
+
+        笔记本内置摄像头大多只有 yuyv422（实测 Integrated Camera 就只有这一种），
+        而 4K / 1080P 的 USB 摄像头两种都有。原来无条件按 mjpeg 去协商，
+        内置摄像头直接 “Could not set video options / I/O error”。
+        """
+        if self.mode != 'mjpeg':
+            self.channels = 1 if self.mode == 'gray' else 3
+            self.color = self.mode != 'gray'
+            return
+        from .params import probe_pixel_formats
+        fmts = probe_pixel_formats(self.p.ffmpeg, self.device)
+        if fmts and 'mjpeg' not in fmts:
+            self.mode = 'bgr24'
+        self.channels = 1 if self.mode == 'gray' else 3
+        self.color = self.mode != 'gray'
+        if self.mode != 'mjpeg':
+            self.note = '设备不支持 MJPG（只有 {}），已改用 rawvideo'.format(
+                ' / '.join(fmts) or '未知格式')
+            if self.p.width * self.p.height > 1280 * 720:
+                # YUYV 走 rawvideo 是未压缩的：1080p@30 要 186 MB/s，管道和 CPU
+                # 都吃不下（实测只有 14 fps，首帧还会超时）。720p 是 83 MB/s，能跑满。
+                self.note += '；{}×{} 在 YUYV 下带宽不足（实测 1080p 约 14 fps），建议改成 1280×720'.format(
+                    self.p.width, self.p.height)
+            print('[眼动] ' + self.note, flush=True)
+
+    def _spawn(self, simple: bool = False) -> None:
+        """起一个 ffmpeg 进程并等第一帧。失败抛 RuntimeError（带 ffmpeg 的原因）。"""
+        self._latest = None
+        self._latest_index = -1
+        self._last_returned = -1
+        self.error = ''
         # bufsize 必须是 0（无缓冲）：给一个 100 MB 的缓冲会让 read() 反复
         # 在缓冲区和返回值之间拷贝，实测吞吐从 48 fps 掉到 3.9 fps
         # stderr 不能丢：摄像头打不开时 ffmpeg 的原因（设备名不对、被占用、
@@ -90,7 +132,7 @@ class FfmpegCapture:
             mode='w+b', prefix='eyetool_ffmpeg_', suffix='.log', delete=False)
         self._errlog_path = self._errlog.name
         try:
-            self.proc = subprocess.Popen(self._cmd(), stdout=subprocess.PIPE,
+            self.proc = subprocess.Popen(self._cmd(simple), stdout=subprocess.PIPE,
                                          stderr=self._errlog, bufsize=0)
         except FileNotFoundError:
             raise RuntimeError(
@@ -108,7 +150,47 @@ class FfmpegCapture:
             time.sleep(0.05)
         if self._latest is None:
             raise RuntimeError('8 秒内没有收到帧。\n{}'.format(self._ffmpeg_error()))
-        return self
+
+    def _release(self) -> None:
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(2)
+                except Exception:                          # noqa: BLE001
+                    self.proc.kill()
+        except Exception:                                  # noqa: BLE001
+            pass
+        self.proc = None
+        self.thread = None
+
+    def start(self):
+        """按「首选 → 换传输 → 用默认模式」逐级退让，尽量拿到画面。
+
+        现场最常见的两种失败都在这里兜住：
+          * 设备只有 yuyv422 → 换 bgr24（_choose_transport 已提前切，这里再兜一层）
+          * 指定分辨率/帧率不被驱动接受 → 去掉这两个参数用设备默认模式
+        """
+        self._resolve_device()
+        self._choose_transport()
+        if self.mode == 'mjpeg':
+            plans = [(False, 'mjpeg'), (False, 'bgr24'), (True, 'bgr24')]
+        else:
+            plans = [(False, self.mode), (True, self.mode)]
+        last_error = None
+        for simple, mode in plans:
+            self.mode = mode
+            self.channels = 1 if mode == 'gray' else 3
+            self.color = mode != 'gray'
+            try:
+                self._spawn(simple)
+                return self
+            except RuntimeError as exc:
+                last_error = exc
+                self._release()
+                retry = '改用默认分辨率重试' if simple else '换传输方式重试'
+                print('[眼动] 打开失败（%s）：%s' % (mode, retry), flush=True)
+        raise last_error or RuntimeError('打不开摄像头')
 
     def _ffmpeg_error(self) -> str:
         """把 ffmpeg 的 stderr 尾巴整理成一句可读的原因。"""
@@ -126,7 +208,10 @@ class FfmpegCapture:
         tail = ' / '.join(lines[-3:]) if lines else '（ffmpeg 没有输出）'
         try:                                   # 取设备清单失败也绝不能盖掉原始报错
             from .params import list_devices
-            avail = ' / '.join(list_devices(self.p.ffmpeg) or []) or '未找到摄像头'
+            names = list_devices(self.p.ffmpeg)
+            # 枚举为空往往是"设备正被这个 ffmpeg 占着"，别写成"未找到摄像头"，
+            # 那句话会把人引到"是不是没插"上，实际是参数协商失败
+            avail = ' / '.join(names) if names else '（本次列举为空，设备可能正被占用）'
         except Exception:                                  # noqa: BLE001
             avail = '（列举失败）'
         return 'ffmpeg 报：{}；当前设备名「{}」，实际可用：{}'.format(

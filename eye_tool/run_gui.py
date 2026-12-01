@@ -82,6 +82,7 @@ class Worker(QtCore.QThread):
     updated = QtCore.pyqtSignal(dict)
     failed = QtCore.pyqtSignal(str)
     status = QtCore.pyqtSignal(str)
+    note = QtCore.pyqtSignal(str)
 
     def __init__(self, params, out_dir='', parent=None):
         super().__init__(parent)
@@ -115,6 +116,8 @@ class Worker(QtCore.QThread):
         self.status.emit('正在打开摄像头…')
         try:
             self.cap = FfmpegCapture(self.params.capture).start()
+            if getattr(self.cap, 'note', ''):
+                self.note.emit(self.cap.note)      # 传输方式被迫变了，告诉界面
         except Exception as exc:                            # noqa: BLE001
             # 把完整堆栈写文件：对话框一行放不下，而且"expected string or
             # bytes-like object, got 'NoneType'" 这种话脱离堆栈根本判不出是哪一步
@@ -399,13 +402,24 @@ class Window(QtWidgets.QMainWindow):
         self._start_worker()
 
     def _start_worker(self):
+        self.transport_note = ''
+        self.status.setToolTip('')
         self.worker = Worker(self.params, self.out_dir)
         self.worker.updated.connect(self.on_update)
         self.worker.failed.connect(self.on_fail)
         self.worker.status.connect(self.status.setText)
+        self.worker.note.connect(self.on_note)
         self.worker.start()
         self.btn_start.setText('停止')
         self.status.setText('运行中')
+
+    def on_note(self, text):
+        """摄像头实际用的传输方式。YUYV 设备带宽有限，1080p 只有 ~14fps，
+        这时状态栏留一个常驻提示，鼠标悬停能看完整说明。"""
+        self.transport_note = text
+        self.status.setText('运行中 · ' +
+                            ('YUYV' if 'rawvideo' in text else 'MJPG'))
+        self.status.setToolTip(text)
 
     def _stop_worker(self):
         if self.worker is not None:
@@ -430,7 +444,7 @@ class Window(QtWidgets.QMainWindow):
         self._set_camera_controls(True)       # 打不开时把设备下拉放开，好换一台再试
 
     def on_update(self, payload):
-        if self.status.text() != '运行中':
+        if self.status.text() != '运行中' and not getattr(self, 'transport_note', ''):
             self.status.setText('运行中')      # 第一帧到了，把"正在打开摄像头"换掉
         vis = payload['vis']
         res = payload['res']

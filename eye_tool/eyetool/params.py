@@ -48,6 +48,32 @@ def list_devices(ffmpeg: str) -> list:
     return [n for n in names if '麦克风' not in n and 'Microphone' not in n.lower()]
 
 
+def probe_pixel_formats(ffmpeg: str, device: str, timeout: float = 12.0) -> list:
+    """列出这台摄像头支持的像素格式（例如 ['yuyv422'] 或 ['mjpeg', 'yuyv422']）。
+
+    为什么需要它：ffmpeg 的 dshow 输入默认按我们指定的 `-vcodec` 去协商，
+    不支持就直接报 “Could not set video options / I/O error”，一句话看不出是格式问题。
+    笔记本内置摄像头往往**只有 yuyv422、没有 MJPG**，而 4K/1080P 那种 USB 摄像头两者都有。
+    设备拿不到（被占用 / 名字不对）时返回空列表，调用方保持原设置、失败后再降级。
+    """
+    import re
+    import subprocess
+    try:
+        out = subprocess.run([ffmpeg, '-hide_banner', '-list_options', 'true',
+                              '-f', 'dshow', '-i', 'video={}'.format(device)],
+                             capture_output=True, text=True, timeout=timeout,
+                             encoding='utf-8', errors='replace').stderr or ''
+    except Exception:                                      # noqa: BLE001
+        return []
+    found = re.findall(r'pixel_format=(\w+)', out)
+    seen, order = set(), []
+    for item in found:
+        if item not in seen:
+            seen.add(item)
+            order.append(item)
+    return order
+
+
 @dataclass
 class CaptureParams:
     # 这台 4K 自动对焦相机的实测能力（ffmpeg -list_options）：

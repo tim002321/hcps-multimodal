@@ -150,8 +150,19 @@ out\<输入名>_<时间>\                离线分析：frames.csv / summary.txt
 **2. 画面一直是黑的 / 很久才出画面**
 4K 摄像头在 DirectShow 下**首帧就要 6 秒左右**（普通内置摄像头 1.8 秒），不是卡死。等 8 秒。
 
-**3. 报"Could not set video options"**
-这台设备不支持当前分辨率。换成 1920×1080 或 1280×720 再开。
+**3. 报"Could not set video options"或"I/O error"**
+
+最常见的原因不是分辨率，而是**像素格式**：笔记本内置摄像头通常只支持 `yuyv422`，不支持 `MJPG`，而工具默认按 MJPG 透传去协商。现在的版本会先探测设备支持哪些格式，不支持就自动改用 rawvideo，日志里会看到：
+
+```
+[眼动] 设备不支持 MJPG（只有 yuyv422），已改用 rawvideo
+```
+
+如果改完还是打不开，才是分辨率超出设备范围，换 1280×720 或 640×480。
+
+**3.1 内置摄像头别用 1080p**
+
+rawvideo 是未压缩的：1080p@30 要 186 MB/s，管道吃不下，实测掉到 **14 fps**（首帧还会超时）。1280×720 是 83 MB/s，能跑满 30 fps，测眨眼和瞳孔完全够用。选 1080p 时状态栏会提示你降分辨率。
 
 **4. mediapipe 报 "The path does not exist"**
 MediaPipe 的 C++ 层打不开含中文的路径。工具会自动在 `%LOCALAPPDATA%\mp_ascii\mediapipe` 建一个目录连接（不需要管理员权限）绕过去；如果还是失败（比如系统禁止 junction），把整个 `eye_tool` 挪到纯英文路径（如 `D:\eye_tool`）即可。
