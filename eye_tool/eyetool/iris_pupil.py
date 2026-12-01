@@ -177,6 +177,9 @@ class IrisTracker:
             info.update(self._pupil_in_iris(frame_bgr, center, r_iris, side))
             out['eyes'][side] = info
         out['ok'] = bool(out['eyes'])
+        # 原始 478 点（原图坐标）：哈欠模块要用嘴部点算 MAR、判"嘴看不看得见"。
+        # 这里顺手带出去，省得为了一张脸再跑一次 FaceMesh。
+        out['lm'] = pts
         return out
 
     # ------------------------------------------------------- 虹膜内部找瞳孔

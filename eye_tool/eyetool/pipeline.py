@@ -11,6 +11,7 @@ from .metrics import EyeMetrics
 from .pupil import detect as detect_pupil
 from .iris_pupil import IrisTracker, iris_mm
 from .scrfd import Scrfd
+from .yawn import MouthClassifier, YawnDetector, mouth_geometry
 
 
 class EyePipeline:
@@ -46,6 +47,71 @@ class EyePipeline:
                       flush=True)
                 self.iris = None
 
+        # 打哈欠：复用同一帧和同一张脸框，不额外跑人脸检测
+        self.yawn = None
+        self._yawn_detector = None
+        self._yawn_snap = None
+        self._yawn_mar = 0.0
+        self._last_yawn_t = -1e9
+        if getattr(params.yawn, 'enabled', True):
+            try:
+                self._yawn_detector = YawnDetector(params.yawn)
+                self.yawn = MouthClassifier(params.yawn.model_path,
+                                            providers=params.yawn.providers).load()
+                print('[眼动] 哈欠模型已加载（{}）'.format(self.yawn.engine), flush=True)
+            except Exception as exc:                        # noqa: BLE001
+                self.yawn = None
+                self._yawn_detector = None
+                print('[眼动] 哈欠模型不可用，只做眼动：{}'.format(str(exc)[:140]),
+                      flush=True)
+
+    def _finish_yawn(self, res, frame, face, t, landmarks=None):
+        """在已有的脸框上顺带判一次哈欠（默认 0.15 秒一次）。
+
+        中间帧直接沿用上次结论，不推进状态机：哈欠是 3~6 秒量级的慢事件，
+        0.15 秒的时间粒度足够，而且能把 9.8 MB 模型的推理开销摊到 4~5 帧上。
+        """
+        if self.yawn is None or self._yawn_detector is None:
+            res['yawn'] = None
+            res['mouth_prob'] = float('nan')
+            res['yawn_state'] = ''
+            res['yawns'] = 0
+            return res
+
+        if face is None:
+            if t - self._last_yawn_t >= self.p.yawn.interval:
+                self._last_yawn_t = t
+                self._yawn_snap = self._yawn_detector.update(t, None, visible=True)
+            return self._attach_yawn(res)
+
+        if t - self._last_yawn_t >= self.p.yawn.interval:
+            self._last_yawn_t = t
+            geom = mouth_geometry(landmarks, face['box'])
+            self._yawn_mar = geom['mar']
+            prob = None
+            if geom['visible']:
+                x1, y1, x2, y2 = [int(round(v)) for v in face['box']]
+                x1 = max(0, x1); y1 = max(0, y1)
+                x2 = min(frame.shape[1], x2); y2 = min(frame.shape[0], y2)
+                crop = frame[y1:y2, x1:x2]
+                if crop.size:
+                    try:
+                        prob = self.yawn.predict(crop)
+                    except Exception:                   # noqa: BLE001 - 判不出来不代表要中断眼动
+                        prob = None
+            self._yawn_snap = self._yawn_detector.update(t, prob, visible=geom['visible'])
+        return self._attach_yawn(res)
+
+    def _attach_yawn(self, res):
+        """把哈欠结论摊平成顶层字段，CSV 与界面直接用。"""
+        snap = self._yawn_snap or {}
+        res['yawn'] = self._yawn_snap
+        res['mouth_prob'] = float(snap.get('prob', float('nan')))
+        res['yawn_state'] = str(snap.get('state', ''))
+        res['yawns'] = int(snap.get('count', 0))
+        res['mouth_mar'] = self._yawn_mar
+        return res
+
     def process(self, frame, t):
         """frame: 灰度或 BGR。返回结果字典（含供标注的几何信息）。"""
         res = {'face_ok': False, 'boxes': [], 'eyes': {}, 'closed': False,
@@ -63,7 +129,7 @@ class EyePipeline:
         face = self._last_face
         if face is None:
             self.metrics.update(t, float('nan'), False)
-            return res
+            return self._finish_yawn(res, frame, None, t)
 
         res['face_ok'] = True
         res['face_box'] = face['box']
@@ -76,7 +142,8 @@ class EyePipeline:
         if self.iris is not None:
             ir = self.iris.process(frame, face['box'])
             if ir.get('ok'):
-                return self._finish_iris(res, ir, t)
+                res = self._finish_iris(res, ir, t)
+                return self._finish_yawn(res, frame, face, t, ir.get('lm'))
 
         diameters, weights = [], []
         for box in boxes:
@@ -176,7 +243,7 @@ class EyePipeline:
                    baseline=self.metrics.baseline,
                    delta_pct=self.metrics.delta_pct(d_mean, found),
                    bpm=self.blink.rate_per_min(t))
-        return res
+        return self._finish_yawn(res, frame, face, t, None)
 
 
     # ------------------------------------------------------------ 虹膜锚定分支

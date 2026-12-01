@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 
+from .yawn import YawnParams
+
 
 def find_ffmpeg(base: str = '') -> str:
     """找一个能用的 ffmpeg.exe。
@@ -149,6 +151,7 @@ class Params:
     pupil: PupilParams = field(default_factory=PupilParams)
     blink: BlinkParams = field(default_factory=BlinkParams)
     output: OutputParams = field(default_factory=OutputParams)
+    yawn: YawnParams = field(default_factory=YawnParams)
 
     def resolve_paths(self, here: str):
         """把留空的模型路径补成默认值。here = eye_tool 目录。"""
@@ -161,10 +164,22 @@ class Params:
                 if os.path.isfile(c):
                     self.detect.face_model = os.path.abspath(c)
                     break
+        if not self.yawn.model_path:
+            # 分发包里模型在 eye_tool/models/；同仓库开发时退回主程序那份
+            cands = [
+                os.path.join(here, 'models', 'yawn_model_80.onnx'),
+                os.path.join(here, '..', 'AAAwindows_code', 'models', 'yawn_model_80.onnx'),
+            ]
+            for c in cands:
+                if os.path.isfile(c):
+                    self.yawn.model_path = os.path.abspath(c)
+                    break
         if not self.capture.ffmpeg:
             self.capture.ffmpeg = find_ffmpeg()
         if self.detect.providers is None:
             self.detect.providers = pick_providers(self.detect.provider)
+        if self.yawn.providers is None:
+            self.yawn.providers = self.detect.providers
         return self
 
 

@@ -166,7 +166,9 @@ class Worker(QtCore.QThread):
                 idx, round(t, 4), int(res['face_ok']),
                 max([v.get('eye_w', 0) for v in res['eyes'].values()] or [0]),
                 _num(res['d_mean']), _num(res['baseline']), _num(res['delta_pct']),
-                int(res['closed']), res['blinks'], _num(res['bpm'])])
+                int(res['closed']), res['blinks'], _num(res['bpm']),
+                _num(res.get('mouth_prob')), res.get('yawn_state', ''),
+                res.get('yawns', 0)])
 
             now = time.perf_counter()
             if now - last_emit < 1.0 / 30.0:
@@ -180,6 +182,10 @@ class Worker(QtCore.QThread):
                     res['d_mean'], res['baseline'], res['delta_pct']),
                 'blinks %d   bpm %.1f   closed %s' % (
                     res['blinks'], res['bpm'], 'Y' if res['closed'] else 'n'),
+                'yawn %-12s p=%.2f  n=%d' % (
+                    res.get('yawn_state', '-') or '-',
+                    res.get('mouth_prob', float('nan')),
+                    res.get('yawns', 0)),
             ])
             self.updated.emit({'vis': small, 'res': res, 't': t,
                                'fps': n / max(1e-6, now - t0)})
@@ -215,24 +221,34 @@ class Window(QtWidgets.QMainWindow):
         self.view.setAlignment(QtCore.Qt.AlignCenter)
         top.addWidget(self.view)
 
-        panel = QtWidgets.QVBoxLayout()
+        # 指标改成两列：加上哈欠之后 12 项，单列会把预览挤变形
+        panel = QtWidgets.QHBoxLayout()
+        panel.setSpacing(14)
         top.addLayout(panel)
         self.labels = {}
-        for key, title in (('fps', '处理帧率'), ('face', '人脸'),
-                           ('eye', '眼宽'), ('pupil', '瞳孔直径'),
-                           ('base', '基线'), ('delta', '相对变化'),
-                           ('blinks', '眨眼次数'), ('bpm', '眨眼频率'),
-                           ('dur', '平均时长'), ('closed', '闭眼占比')):
+        left = QtWidgets.QVBoxLayout()
+        right = QtWidgets.QVBoxLayout()
+        panel.addLayout(left)
+        panel.addLayout(right)
+
+        items = [('fps', '处理帧率'), ('face', '人脸'),
+                 ('eye', '眼宽'), ('pupil', '瞳孔直径'),
+                 ('base', '基线'), ('delta', '相对变化'),
+                 ('blinks', '眨眼次数'), ('bpm', '眨眼频率'),
+                 ('dur', '平均时长'), ('closed', '闭眼占比'),
+                 ('mouth', '张嘴概率'), ('yawns', '哈欠次数')]
+        for index, (key, title) in enumerate(items):
             box = QtWidgets.QVBoxLayout()
             t = QtWidgets.QLabel(title)
             t.setStyleSheet('color:#666; font-size:12px;')
             v = QtWidgets.QLabel('--')
-            v.setStyleSheet('color:#111; font-size:22px; font-weight:600;')
+            v.setStyleSheet('color:#111; font-size:20px; font-weight:600;')
             box.addWidget(t)
             box.addWidget(v)
-            panel.addLayout(box)
+            (left if index % 2 == 0 else right).addLayout(box)
             self.labels[key] = v
-        panel.addStretch(1)
+        left.addStretch(1)
+        right.addStretch(1)
 
         self.plot = pg.PlotWidget()
         self.plot.setBackground('w')
@@ -499,6 +515,25 @@ class Window(QtWidgets.QMainWindow):
                                      if np.isfinite(res['delta_pct']) else '--')
         self.labels['blinks'].setText(str(res['blinks']))
         self.labels['bpm'].setText('%.1f' % res['bpm'] if np.isfinite(res['bpm']) else '--')
+
+        # 哈欠：概率正常显示；嘴被遮住时显示 --，并用颜色区分状态
+        prob = res.get('mouth_prob', float('nan'))
+        state = res.get('yawn_state', '') or ''
+        self.labels['mouth'].setText('%.2f' % prob if np.isfinite(prob) else '--')
+        self.labels['yawns'].setText(str(res.get('yawns', 0)))
+        color = {'yawning': '#B03A2E', 'open': '#BA7517',
+                 'mouth_hidden': '#7F8C8D', 'no_face': '#7F8C8D'}.get(state, '#111111')
+        self.labels['mouth'].setStyleSheet(
+            'color:%s; font-size:20px; font-weight:600;' % color)
+        self.labels['yawns'].setStyleSheet(
+            'color:%s; font-size:20px; font-weight:600;' % color)
+        self.labels['mouth'].setToolTip({
+            'yawning': '正在打哈欠（连续张嘴已超过判定时长）',
+            'open': '张嘴中，时间不够还不算哈欠',
+            'mouth_hidden': '低头或侧脸，嘴不可见，本轮不判定',
+            'no_face': '画面里没有人脸',
+        }.get(state, ''))
+
         if self.worker and self.worker.pipe:
             d = self.worker.pipe.blink.mean_duration_ms()
             self.labels['dur'].setText('%.0f ms' % d if np.isfinite(d) else '--')
@@ -519,7 +554,8 @@ class Window(QtWidgets.QMainWindow):
         with open(path, 'w', newline='', encoding='utf-8-sig') as fh:
             w = csv.writer(fh)
             w.writerow(['frame', 't', 'face_ok', 'eye_w', 'd_mean',
-                        'baseline', 'delta', 'closed', 'blinks', 'bpm'])
+                        'baseline', 'delta', 'closed', 'blinks', 'bpm',
+                        'mouth_prob', 'yawn_state', 'yawns'])
             w.writerows(self.worker.rows)
         self.status.setText('CSV: ' + os.path.basename(path))
 
