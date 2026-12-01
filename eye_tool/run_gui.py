@@ -125,7 +125,8 @@ class SizeProbe(QtCore.QThread):
             # 6 秒足够正常的 -list_options（实测 0.3~1 秒）；设备被别的程序
             # 占着时 ffmpeg 会一直等，缩短超时免得界面长时间停在"探测中"
             modes = probe_resolutions(self.ffmpeg, self.device, timeout=6.0)
-        except Exception:                                  # noqa: BLE001
+        except Exception as exc:                           # noqa: BLE001
+            print('[眼动] 分辨率探测异常：%r' % (exc,), flush=True)
             modes = []
         self.done.emit(self.device, modes)
 
@@ -450,13 +451,32 @@ class Window(QtWidgets.QMainWindow):
         self.timer.start(200)
 
     # ---------------------------------------------------------- 摄像头选择
+    def _log(self, text):
+        """启动/探测的关键步骤同时写控制台和 out/startup.log。
+
+        "分辨率探测不出来"这类问题，光看界面看不出卡在哪：是 ffmpeg 没找到、
+        设备名不对、还是 ffmpeg 打开了设备却超时。把每一步的原始结果留下来，
+        下次直接看日志就能定位，不用反复问。
+        """
+        line = '[%s] %s' % (time.strftime('%H:%M:%S'), text)
+        print('[眼动] ' + text, flush=True)
+        try:
+            os.makedirs(self.out_dir, exist_ok=True)
+            with open(os.path.join(self.out_dir, 'startup.log'), 'a',
+                      encoding='utf-8') as fh:
+                fh.write(line + '\n')
+        except Exception:                                  # noqa: BLE001
+            pass
+
     def scan_devices(self, manual=False):
         """后台列一遍本机摄像头。"""
         if self._scan_thread is not None and self._scan_thread.isRunning():
+            self._log('扫描已在运行，忽略本次请求')
             return
         if manual:
             self.status.setText('正在扫描摄像头…')
         self.btn_scan.setEnabled(False)
+        self._log('开始扫描设备 | ffmpeg=%s' % (self.params.capture.ffmpeg or '（空）'))
         self._scan_thread = ScanThread(self)
         self._scan_thread.done.connect(self.on_devices)
         self._scan_thread.start()
@@ -465,6 +485,7 @@ class Window(QtWidgets.QMainWindow):
         self.btn_scan.setEnabled(True)
         current = self.params.capture.device
         self._devices = list(names or [])
+        self._log('扫描完成：%d 台 %s' % (len(self._devices), self._devices))
         if not self._devices:
             # 关键：这里不能只写状态栏就 return —— 分辨率下拉还停在"探测中…"，
             # 看起来像一直卡住。扫不到设备就等于问不出它支持什么，直接给结论。
@@ -525,10 +546,21 @@ class Window(QtWidgets.QMainWindow):
         if cached:
             self._build_size_combo(cached)
             return
-        # 采集中不去探测：ffmpeg 已经把设备独占了，再起一个会一直等到超时，
-        # 界面就会长时间停在"探测中…"。下拉此时本来就是锁的，不刷新也没损失。
+        # 采集中不去探测：ffmpeg 已经把设备独占了，再起一个会一直等到超时。
+        # 但**不能只是 return** —— 初始化时下拉是"探测中…"，直接返回就永远停在
+        # 那（用户看到的就是"能采集，但分辨率一直测不出来"）。先显示当前档，
+        # 记下待探测设备，停止采集后自动补一次。
         if self.worker is not None:
-            self.status.setText('采集中不重新探测分辨率（停止后点「刷新」）')
+            self._pending_size_device = device
+            if self.combo_size.currentData() is None:
+                self._build_size_combo([], (
+                    '采集进行中，暂时无法探测可用分辨率（设备被采集独占）。\n'
+                    '停止采集后会自动更新，或点「刷新」手动重试。'))
+                if self.combo_size.count():
+                    # 别写"无法探测"——采集期间探测不了是设计如此，不是故障
+                    self.combo_size.setItemText(
+                        0, '%d×%d（采集中·停止后更新）'
+                        % (int(self.params.capture.width), int(self.params.capture.height)))
             return
         if self._size_thread is not None and self._size_thread.isRunning():
             # 上一次还在跑（设备忙时会拖到超时）：记下这次要探的设备，
@@ -540,6 +572,7 @@ class Window(QtWidgets.QMainWindow):
         self.combo_size.addItem('探测中…', None)
         self.combo_size.setToolTip('正在问这台摄像头支持哪些分辨率…（最多 6 秒）')
         self._size_watchdog.start(9000)        # 兜底：无论哪条链路卡住都要给结论
+        self._log('探测分辨率：device=%r ffmpeg=%r' % (device, self.params.capture.ffmpeg))
         self._size_thread = SizeProbe(self.params.capture.ffmpeg, device, self)
         self._size_thread.done.connect(self._on_sizes)
         self._size_thread.start()
@@ -553,6 +586,7 @@ class Window(QtWidgets.QMainWindow):
         """
         if self.combo_size.currentData() is not None:
             return                              # 已经有结果了，只是定时器晚到
+        self._log('探测超时 9 秒（设备可能被占用），转为锁定当前档')
         self._build_size_combo([], (
             '探测超时（9 秒）：这台摄像头很可能正被别的程序占用。\n'
             '关掉相机 App / 其它眼动工具窗口 / 正在采集的主程序，再点「刷新」。'))
@@ -560,6 +594,10 @@ class Window(QtWidgets.QMainWindow):
 
     def _on_sizes(self, device, modes):
         self._size_watchdog.stop()
+        self._log('探测结果：device=%r 模式数=%d %s' % (
+            device, len(modes or []),
+            ' '.join('%dx%d@%.0f' % (m['width'], m['height'], m.get('fps') or 0)
+                     for m in (modes or []))))
         if modes:
             self._modes_cache[device] = modes
         # 空结果也交给 _build_size_combo：它会锁定当前档并禁用下拉，
@@ -784,6 +822,12 @@ class Window(QtWidgets.QMainWindow):
             self.worker = None
         self.btn_start.setText('开始')
         self._set_size_locked(False)          # 停止后放开分辨率
+        # 采集期间设备被独占，探测被推迟了：现在补上
+        pending = getattr(self, '_pending_size_device', '')
+        if pending and not self._modes_cache.get(pending):
+            self._pending_size_device = ''
+            self._log('采集结束，补探分辨率：%r' % pending)
+            self._refresh_sizes(pending)
 
     def toggle(self):
         if self.worker is None:
