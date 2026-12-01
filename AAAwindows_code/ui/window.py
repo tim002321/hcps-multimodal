@@ -1382,13 +1382,18 @@ class CameraPage(BasePage):
         body.addWidget(preview_card, 3)
 
         settings = Card('采集设置')
-        settings.setFixedWidth(theme.scaled(300))
+        # 340 而不是 300：标签定为 84 之后，摄像头下拉只剩不到 150px，
+        # 设备名会被截成「0 · Integratec」
+        settings.setFixedWidth(theme.scaled(370))
 
         def field_row(text: str) -> QHBoxLayout:
-            """一行「标签 + 控件」。标签定宽，保证四个输入框左边缘对齐。"""
+            """一行「标签 + 控件」。标签定宽，保证四个输入框左边缘对齐。
+
+            84 而不是 74：「JPEG 质量」中英混排在 74 里会被截成「JPEG 质」。
+            """
             layout = QHBoxLayout()
             name = label(text, 'Dim')
-            name.setFixedWidth(theme.scaled(74))
+            name.setFixedWidth(theme.scaled(84))
             layout.addWidget(name)
             return layout
 
@@ -1536,7 +1541,14 @@ class CameraPage(BasePage):
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
         for item in self._camera_items:
-            self.device_combo.addItem(display_name(item), int(item['index']))
+            # 下拉里只放设备名，不带「0 · 」前缀：设置卡固定宽，带序号时
+            # "0 · Integrated Camera" 会被省略号截成 "0 · Integrated Camer"。
+            # 序号放到 data 和 tooltip 里，排查时照样能看到。
+            full = display_name(item)
+            name = str(item.get('name') or '').strip() or full
+            self.device_combo.addItem(name, int(item['index']))
+            self.device_combo.setItemData(self.device_combo.count() - 1, full,
+                                          Qt.ToolTipRole)
         row = next((i for i, item in enumerate(self._camera_items)
                     if int(item['index']) == pick), 0)
         self.device_combo.setCurrentIndex(row)
@@ -1682,8 +1694,7 @@ class CameraPage(BasePage):
         except Exception:                             # noqa: BLE001
             pass
         if video:
-            folder = os.path.basename(os.path.dirname(video))
-            self.db_label.setText('录像  {}/{}'.format(folder, os.path.basename(video)))
+            self.db_label.setText('录像  ' + os.path.basename(os.path.dirname(video)))
             self.db_label.setToolTip(video)
         else:
             self.db_label.setText('录像  （未开启）')
@@ -1912,8 +1923,7 @@ class CameraPage(BasePage):
         # 完整路径放 tooltip，避免 300px 宽里折成三行。
         video = stats.get('video_path') or ''
         if video:
-            self.db_label.setText('录像  {}/{}'.format(
-                os.path.basename(os.path.dirname(video)), os.path.basename(video)))
+            self.db_label.setText('录像  ' + os.path.basename(os.path.dirname(video)))
             self.db_label.setToolTip(video)
         else:
             self.db_label.setText('录像  （未开启）')
@@ -1973,23 +1983,27 @@ class CameraPage(BasePage):
         self.tile_yawn.set_value(str(snapshot.yawn_count),
                                  accent=fatigue_colors.get(snapshot.fatigue,
                                                            theme.PALETTE['red']))
+        # 注释里不写 fps/ms（用户要求）：这两项是检测开销，现场看数值就够，
+        # 有需要悬停看。注释只留"为什么这一格没有数"这类信息。
+        parts = []
         if snapshot.state == 'mouth_hidden':
             # 这一帧没有张口概率，别显示 -1.00 / 0.00 误导人
             prob_text = '—'
-            detail = '嘴不可见 · {:.1f}fps'.format(snapshot.fps)
+            parts.append('嘴不可见')
             if snapshot.gate_reason and snapshot.gate_reason != 'low_conf':
-                detail += ' · {}'.format(snapshot.gate_reason)
+                parts.append(str(snapshot.gate_reason))
         else:
             prob_text = '{:.2f}'.format(snapshot.prob)
-            detail = '{:.1f}fps · {:.0f}ms'.format(snapshot.fps, snapshot.latency_ms)
         if snapshot.hidden_ratio >= 0.01:
-            detail += ' · 低头 {:.0f}%'.format(snapshot.hidden_ratio * 100)
+            parts.append('低头 {:.0f}%'.format(snapshot.hidden_ratio * 100))
         if snapshot.state == 'no_face':
-            detail += ' · 无人脸'
-        # 指标块只有 ~140px 宽，注释要短；模型名/后端放 tooltip
+            parts.append('无人脸')
+        detail = ' · '.join(parts)
+        # 指标块只有 ~140px 宽，注释要短；模型名/后端/帧率/耗时放 tooltip
         self.tile_yawn_prob.setToolTip(
-            '打哈欠检测 · 后端 {} · 只识别画面中间那一个人\n'
-            '阈值与时长在 config.ini 的 [vision] 段'.format(snapshot.backend or '推理中'))
+            '打哈欠检测 · 后端 {} · {:.1f} fps · {:.0f} ms\n'
+            '只识别画面中间那一个人；阈值与时长在 config.ini 的 [vision] 段'.format(
+                snapshot.backend or '推理中', snapshot.fps, snapshot.latency_ms))
         self.tile_yawn_prob.set_value(
             prob_text, note=detail,
             accent=colors.get(snapshot.state, theme.PALETTE['text_dim']))
