@@ -2219,6 +2219,15 @@ class MonitorWindow(QMainWindow):
         self.header_start_button.setMinimumWidth(96)
         self.header_start_button.clicked.connect(self.connect_devices)
         layout.addWidget(self.header_start_button)
+        # 换人不重启：只换会话目录与库，设备连接和摄像头流都不动
+        self.switch_button = QPushButton('切换会话')
+        self.switch_button.setMinimumWidth(96)
+        self.switch_button.setToolTip(
+            '换人 / 换任务：不重启程序、不断开设备与摄像头，\n'
+            '只把数据写到新的会话目录和新库。\n'
+            '当前会话会正常收尾（提交、回填汇总、关库）。')
+        self.switch_button.clicked.connect(self.prompt_switch_session)
+        layout.addWidget(self.switch_button)
         self.stop_button = QPushButton('结束采集')
         self.stop_button.setObjectName('Danger')
         self.stop_button.setMinimumWidth(96)
@@ -2242,15 +2251,22 @@ class MonitorWindow(QMainWindow):
         self.status_text = label('就绪', 'BrandSub')
         layout.addWidget(self.status_text)
         layout.addStretch(1)
+        self.status_right = label('', 'BrandSub')
+        layout.addWidget(self.status_right)
+        self._refresh_session_info()
+        return bar
+
+    def _refresh_session_info(self) -> None:
+        """底部右侧那串「库路径 | 被试 | 总线」。切换会话后要重刷。"""
         info = self.session_info
         parts = [info.get('db_path', '')]
         if info.get('subject'):
             parts.append('被试 ' + info['subject'])
         if info.get('server'):
             parts.append('总线 ' + info['server'])
-        self.status_right = label('  |  '.join(p for p in parts if p), 'BrandSub')
-        layout.addWidget(self.status_right)
-        return bar
+        text = '  |  '.join(p for p in parts if p)
+        self.status_right.setText(text)
+        self.status_right.setToolTip(text)
 
     # ------------------------------------------------------------- 阶段门控
     def page_index(self, name: str) -> int:
@@ -2366,6 +2382,9 @@ class MonitorWindow(QMainWindow):
         if hasattr(self, 'header_start_button'):
             self.header_start_button.setVisible(in_acq)
             self.stop_button.setVisible(in_acq)
+            # 切换会话只在采集段露出：回放/分析段点它没有意义
+            if hasattr(self, 'switch_button'):
+                self.switch_button.setVisible(in_acq and not self.review_only)
 
         self.prev_button.setEnabled(self.stage > 0 and self.can_enter(self.stage - 1))
         self.stage_hint.setStyleSheet('')
@@ -2665,6 +2684,94 @@ class MonitorWindow(QMainWindow):
                 self.status.set('camera', 'error', '', str(exc))
 
     # ------------------------------------------------------------- 采集阶段
+    def prompt_switch_session(self) -> None:
+        """顶栏「切换会话」：弹登录框填新的人员/任务，然后热切换。"""
+        from ui.profile import ProfileDialog
+
+        try:
+            profile = ProfileDialog.collect(self.cfg, self)
+        except Exception as exc:                          # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, '打开不了会话信息', str(exc))
+            return
+        if profile is None:
+            return                                        # 用户取消
+        if getattr(profile, 'reviewing', False):
+            QtWidgets.QMessageBox.information(
+                self, '仅回看模式',
+                '「直接查看历史」不采集数据，不需要切换会话。')
+            return
+        try:
+            path = self.switch_session(profile)
+        except Exception as exc:                          # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, '切换会话失败', str(exc))
+            return
+        self.status_text.setText('已切换到新会话')
+        QtWidgets.QMessageBox.information(
+            self, '已切换会话',
+            '新会话：{}\n\n数据库：\n{}\n\n设备与摄像头没有断开，可以继续采集。'.format(
+                profile.session_subdir(), path))
+
+    def switch_session(self, profile) -> str:
+        """运行中切换到新会话：停写 → flush → 关库 → 新建目录与库 → 恢复写入。
+
+        换人不用重启进程，靠的是**会话与进程解耦**：
+          * BLE 接收线程一直接在跑，数据只是往写库队列里塞；真正的换库动作
+            提交进同一个队列，排在已入队任务之后，天然串行，不会写串库；
+          * 摄像头只换「写到哪个库 / 哪个目录」，CaptureThread 照常出帧，
+            换的瞬间不重开设备（DShow 重开要 1~6 秒，换人会掉一段数据）。
+
+        profile 需要有 name / task / started_at / session_subdir()（ui.profile.Profile）。
+        """
+        if self.writer is None:
+            raise RuntimeError('没有写库线程，无法切换会话')
+        from core.db_storage import SensorDB
+
+        cfg = self.cfg
+        old_storage = self._storage()
+        new_storage = SensorDB(
+            data_dir=getattr(cfg, 'data_dir', None) or None,
+            commit_interval=getattr(cfg, 'commit_interval', 0.5),
+            commit_rows=getattr(cfg, 'commit_rows', 2000),
+            session_subdir=profile.session_subdir())
+
+        def _swap():
+            # 这段在写库线程里执行：它前面所有入库任务都已落地，之后的任务
+            # 才会看到新的 storage，因此不会出现"旧库关了还有任务写它"
+            try:
+                if old_storage is not None:
+                    old_storage.commit()
+                    old_storage.close()
+                self.writer.recorder.storage = new_storage
+            except Exception as exc:                      # noqa: BLE001
+                print('[会话] 换库失败：{}'.format(exc), flush=True)
+
+        self.writer.submit(_swap)
+        if not self.writer.drain():
+            print('[会话] 等待写库队列清空超时，继续切换（可能丢少量数据）', flush=True)
+
+        # 摄像头：只换目标，不重开设备
+        if self.camera_service is not None and self.camera_service.running:
+            try:
+                self.camera_service.switch_session(new_storage.db_path)
+            except Exception as exc:                      # noqa: BLE001
+                print('[会话] 摄像头换库失败：{}'.format(exc), flush=True)
+
+        self.session_info.update({
+            'db_path': new_storage.db_path,
+            'subject': '{} / {}'.format(profile.name, profile.task),
+            'server': '{}:{}'.format(profile.server_host,
+                                     getattr(cfg, 'server_port', 0)),
+        })
+        self.session_info['profile'] = profile
+        # 新会话：曲线清空、采集基线重记（否则「这次采到没有」会用上一场的存量）
+        self.buffers.reset()
+        self.begin_acquisition()
+        self.invalidate_from(1)
+        self._refresh_session_info()
+        print('[会话] 已切换：{} / {}'.format(profile.name, profile.task), flush=True)
+        print('[存储] ' + new_storage.db_path, flush=True)
+        return new_storage.db_path
+
     def begin_acquisition(self) -> None:
         """开始一次采集：记录计数器基线，用于结束时判断"这次到底采到没有"。"""
         counters = self.buffers.snapshot()['counters']

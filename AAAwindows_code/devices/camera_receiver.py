@@ -158,6 +158,94 @@ class CameraWriter(threading.Thread):
         self._video_failed = False       # 编码器打不开就只存图片，不再每批重试
         self.session_id: Optional[int] = None
         self.conn: Optional[sqlite3.Connection] = None
+        self.video = None                # 当前会话的 mp4 写入器（换会话时 release）
+        # 换会请求：采集线程只往队列塞帧，切换由本线程在批次边界执行
+        self._pending_switch: Optional[dict] = None
+        self._switch_lock = threading.Lock()
+
+    # ------------------------------------------------------------- 会话切换
+    def switch_session(self, db_path: str, frames_dir: Optional[str] = None,
+                       video_path: str = '') -> None:
+        """请求切到新会话（新库 + 新目录）。**不停止采集线程**。
+
+        实际动作由写盘线程在下一批落盘之后执行：先把队列里剩的帧写完、
+        回填旧会话汇总、收尾旧 mp4、关旧库，再开新库、写新会话行。
+        采集线程（CameraCapture）只是继续往队列塞帧，完全感知不到——
+        换的是"往哪里存"，不是"从哪里取"。
+        """
+        base = os.path.dirname(os.path.abspath(db_path))
+        target = {
+            'db_path': db_path,
+            'frames_dir': frames_dir or os.path.join(base, 'camera_frames'),
+            'video_path': video_path,
+            'data_dir': base,
+        }
+        with self._switch_lock:
+            self._pending_switch = target
+
+    def _take_switch(self) -> Optional[dict]:
+        with self._switch_lock:
+            target = self._pending_switch
+            self._pending_switch = None
+        return target
+
+    def _apply_switch(self, target: dict) -> None:
+        self.db_path = target['db_path']
+        self.frames_dir = target['frames_dir']
+        self.video_path = target['video_path']
+        self.data_dir = target['data_dir']
+        if self.save_frames:
+            try:
+                os.makedirs(self.frames_dir, exist_ok=True)
+            except OSError as exc:
+                self.save_frames = False
+                print('[摄像头] 图片目录建不出来，改为只存视频：{}'.format(exc), flush=True)
+        # 新会话的统计从 0 起（对外"这场采到多少"的语义就是单个会话）
+        self.stats.update({'written': 0, 'files': 0, 'video_frames': 0,
+                           'video': '', 'dropped': 0, 'errors': 0})
+        self._video_failed = False
+
+    def _open_session(self) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.execute('PRAGMA journal_mode=WAL')
+        self.conn.execute('PRAGMA synchronous=NORMAL')
+        self.conn.execute('PRAGMA busy_timeout=5000')   # 与 BLE 传感器库共用同一个文件时避免 locked
+        for ddl in DDL:
+            self.conn.execute(ddl)
+        ensure_columns(self.conn)
+        # 懒建：等第一帧到了在 _flush 里按实际分辨率开（DSHOW 预热常常 >1 秒）
+        self.video = None
+        self.conn.execute(
+            'INSERT INTO camera_sessions (started_at, camera, width, height, target_fps, dir, video)'
+            ' VALUES (?,?,?,?,?,?,?)',
+            (now_str(), self.camera, None, None, self.target_fps,
+             self._rel(os.path.dirname(self.frames_dir)) if self.save_frames else '',
+             ''))
+        self.session_id = self.conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+        self.conn.commit()
+
+    def _close_session(self) -> None:
+        """收尾当前会话：关 mp4、回填汇总、关库。"""
+        if self.video is not None:
+            try:
+                self.video.release()
+            except Exception:                             # noqa: BLE001
+                pass
+            self.video = None
+        if self.conn is not None:
+            try:
+                self.conn.execute(
+                    'UPDATE camera_sessions SET ended_at=?, frame_count=?, video_frames=?, video=?'
+                    ' WHERE id=?',
+                    (now_str(), self.stats['written'], self.stats['video_frames'],
+                     self._rel(self.stats['video']) if self.stats['video'] else '',
+                     self.session_id))
+                self.conn.commit()
+            except Exception as exc:                      # noqa: BLE001
+                print('[摄像头] 会话收尾失败：{}'.format(exc), flush=True)
+            self.conn.close()
+            self.conn = None
 
     # ------------------------------------------------------------- 采集线程调用
     def submit(self, record: tuple) -> None:
@@ -244,31 +332,13 @@ class CameraWriter(threading.Thread):
 
     # ------------------------------------------------------------- 线程主体
     def run(self) -> None:
-        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
         if self.save_frames:
             try:
                 os.makedirs(self.frames_dir, exist_ok=True)
             except OSError as exc:
                 self.save_frames = False
                 print('[摄像头] 图片目录建不出来，改为只存视频：{}'.format(exc), flush=True)
-
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.conn.execute('PRAGMA journal_mode=WAL')
-        self.conn.execute('PRAGMA synchronous=NORMAL')
-        self.conn.execute('PRAGMA busy_timeout=5000')   # 与 BLE 传感器库共用同一个文件时避免 locked
-        for ddl in DDL:
-            self.conn.execute(ddl)
-        ensure_columns(self.conn)
-
-        video = None                # 懒建：等第一帧到了在 _flush 里按实际分辨率开
-        self.conn.execute(
-            'INSERT INTO camera_sessions (started_at, camera, width, height, target_fps, dir, video)'
-            ' VALUES (?,?,?,?,?,?,?)',
-            (now_str(), self.camera, None, None, self.target_fps,
-             self._rel(os.path.dirname(self.frames_dir)) if self.save_frames else '',
-             ''))
-        self.session_id = self.conn.execute('SELECT last_insert_rowid()').fetchone()[0]
-        self.conn.commit()
+        self._open_session()
 
         pending = []
         last_commit = time.time()
@@ -283,28 +353,28 @@ class CameraWriter(threading.Thread):
             if pending and (len(pending) >= self.batch_rows
                             or now - last_commit >= self.commit_interval
                             or (record is None and self._stop_event.is_set())):
-                video = self._flush(pending, self.conn, video)
+                self.video = self._flush(pending, self.conn, self.video)
                 pending.clear()
                 last_commit = now
+
+            # 换会话：先把手上这批写完，再收尾旧会话、开新会话。
+            # 采集线程不受影响，队列里的后续帧会落到新库里。
+            target = self._take_switch()
+            if target is not None:
+                if pending:
+                    self.video = self._flush(pending, self.conn, self.video)
+                    pending.clear()
+                    last_commit = time.time()
+                self._close_session()
+                self._apply_switch(target)
+                self._open_session()
+                print('[摄像头] 已切到新会话库 {}'.format(self.db_path), flush=True)
+
             if record is None and self._stop_event.is_set() and self.queue.empty():
                 break
         if pending:
-            video = self._flush(pending, self.conn, video)
-        if video is not None:
-            try:
-                video.release()
-            except Exception:                             # noqa: BLE001
-                pass
-        if self.conn is not None:
-            self.conn.execute(
-                'UPDATE camera_sessions SET ended_at=?, frame_count=?, video_frames=?, video=?'
-                ' WHERE id=?',
-                (now_str(), self.stats['written'], self.stats['video_frames'],
-                 self._rel(self.stats['video']) if self.stats['video'] else '',
-                 self.session_id))
-            self.conn.commit()
-            self.conn.close()
-            self.conn = None
+            self.video = self._flush(pending, self.conn, self.video)
+        self._close_session()
 
     def stop(self, timeout: float = 8.0) -> None:
         self._stop_event.set()
@@ -515,6 +585,28 @@ class CameraService:
         if self.capture.is_alive():
             self.capture.join(3.0)
         self.writer.stop()
+
+    def switch_session(self, db_path: str, cam_dir: Optional[str] = None) -> str:
+        """运行中换会话：只换"存哪里"，采集线程不动。
+
+        db_path : 新的会话库（和心电/手环同一个文件）
+        cam_dir : 这次会话的图片/录像目录；不传就按新库同级的 camera_<时间戳>
+        """
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        base = os.path.dirname(os.path.abspath(db_path))
+        if cam_dir is None:
+            cam_dir = os.path.join(base, 'camera_{}'.format(stamp))
+            suffix = 1
+            while os.path.exists(cam_dir):
+                cam_dir = os.path.join(base, 'camera_{}_{:02d}'.format(stamp, suffix))
+                suffix += 1
+        self.db_path = db_path
+        self.cam_dir = cam_dir
+        self.frames_dir = os.path.join(cam_dir, 'frames')
+        self.video_path = os.path.join(cam_dir, 'video_{}.mp4'.format(stamp))
+        self.writer.switch_session(db_path, frames_dir=self.frames_dir,
+                                   video_path=self.video_path)
+        return cam_dir
 
     def latest_frame(self):
         return self.capture.latest_frame()
