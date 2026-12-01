@@ -107,6 +107,7 @@ python -m venv .venv
 out\gui\live_20261125_1530.csv      实时采集
 out\gui\shot_153012.png             截图（画面）
 out\gui\shot_153012_ui.png          截图（整个界面）
+out\eye.db                          数据库（实时 + 离线共用，累积保存）
 out\blink\blink_20261125_1530.csv   眨眼对拍数据 + .png 曲线图
 out\<输入名>_<时间>\                离线分析：frames.csv / summary.txt / frames\*.png
 ```
@@ -130,6 +131,67 @@ out\<输入名>_<时间>\                离线分析：frames.csv / summary.txt
 | `yawn_state` | `normal` / `open` / `yawning` / `mouth_hidden` / `no_face` |
 | `yawns` | 累计哈欠次数 |
 | `bpm` | 眨眼频率（次/分） |
+
+### 2.3 数据库（SQLite，默认开着）
+
+实时界面和离线分析都会把同一份数据写进 `out\eye.db`——**多次运行累积在
+同一个库里，每次采集是一个 session**。CSV 仍然照写，两者不冲突。
+
+```
+out\eye.db
+├── eye_sessions   每次采集一行：设备、分辨率、帧数、时长、眨眼数、哈欠数、统计
+├── eye_samples    每帧一行（宽表，15 个字段）
+└── eye_events     事件表：blink / long_closure / yawn
+```
+
+用命令看：
+
+```bat
+python tools\query_eye_db.py                        :: 列出所有会话
+python tools\query_eye_db.py --session <会话id>      :: 概况 + 每 5 秒聚合 + 事件
+python tools\query_eye_db.py --bucket 10            :: 聚合窗口改 10 秒
+python tools\query_eye_db.py --sql "SELECT kind, COUNT(*) FROM eye_events GROUP BY kind"
+```
+
+不想写库就加 `--no-db`（实时界面和 `run_offline.py` 都支持），要换路径用
+`--db D:\data\eye.db`。
+
+**为什么是宽表，不是主程序那种 `(time, value)`**
+
+主程序的传感器表只有两列，多通道塞 JSON，好处是加新传感器不用改结构。
+眼动字段固定，而且分析几乎全是聚合（PERCLOS、基线漂移、眨眼间隔分布），
+宽表能直接 `AVG(pupil_mm) GROUP BY ...`；两列结构在 SQLite 里没法聚合 JSON。
+
+**两个时间列，各有各的用处**
+
+| 列 | 用途 |
+|---|---|
+| `t_rel` | 相对开始的秒数。分析用这个，不受系统时间跳变影响 |
+| `ts` | 绝对时间，格式与主程序一致（`2026-12-01 14:28:00.123456`） |
+
+要和心电/手环对齐时挂上主程序的库，按 `ts` 做区间聚合（眼动 30 Hz，心电
+250 Hz，只能按时间窗统计，不能逐点 JOIN）：
+
+```sql
+ATTACH 'C:\...\AAAwindows_code\data\20261201_142800.db' AS m;
+
+SELECT CAST(e.t_rel / 10 AS INT) * 10 AS 起秒,
+       AVG(e.pupil_mm)                  AS 瞳孔mm,
+       100.0 * SUM(e.closed) / COUNT(*) AS 闭眼pct,
+       (SELECT AVG(CAST(json_extract(x.value, '$.ECG') AS REAL))
+          FROM m.ecg_data x
+         WHERE x.time BETWEEN MIN(e.ts) AND MAX(e.ts)) AS 心电均值
+FROM eye_samples e
+WHERE e.session_id = '20261201_142800_live'
+GROUP BY 起秒;
+```
+
+**注意 `pupil_mm IS NULL` 不等于没检测到人**
+
+`face_ok=1` 只说明 SCRFD 找到脸了；瞳孔为空说明虹膜/瞳孔那块测不出来
+（闭眼、侧脸、太远、反光）。示例库里就有一段是「有脸 100%、有瞳孔 38%」，
+这类帧计入 `closed` 但不算有效瞳孔。算均值时 NULL 不进 `AVG()`，所以不会
+把均值拖低——但也别拿帧数当有效样本数。
 
 ---
 
@@ -249,6 +311,8 @@ eye_tool\
 ├── models\yawn_model_80.onnx  打哈欠模型（HippoYD，9.4 MB）
 ├── bin\                       放 ffmpeg.exe（需自己下载，见第一步）
 ├── tests\test_yawn.py         哈欠状态机的单元测试（7 条）
+├── tests\test_store.py        数据库写入的单元测试（16 条）
+├── tools\query_eye_db.py      查库工具（列会话 / 聚合 / 自定义 SQL）
 └── eyetool\                   算法与采集
     ├── capture.py             ffmpeg 管道 / 图片目录 / 视频文件三种源
     ├── params.py              全部可调参数集中在这里
@@ -259,6 +323,7 @@ eye_tool\
     ├── blink.py               眨眼判定
     ├── yawn.py                张嘴分类器 + 哈欠状态机 + 嘴部门控
     ├── metrics.py             基线、有效率、闭眼占比
+    ├── store.py               SQLite 落库（宽表 + 事件表，WAL 攒批写）
     └── pipeline.py            串起来 + 画标注
 ```
 

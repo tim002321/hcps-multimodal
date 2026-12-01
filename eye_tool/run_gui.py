@@ -103,10 +103,13 @@ class Worker(QtCore.QThread):
     status = QtCore.pyqtSignal(str)
     note = QtCore.pyqtSignal(str)
 
-    def __init__(self, params, out_dir='', parent=None):
+    def __init__(self, params, out_dir='', db_path='', parent=None):
         super().__init__(parent)
         self.params = params
         self.out_dir = out_dir or os.path.join(HERE, 'out', 'gui')
+        self.db_path = db_path
+        self.store = None
+        self.db_error = ''
         self.running = True
         self.cap = None
         self.pipe = None
@@ -162,6 +165,23 @@ class Worker(QtCore.QThread):
             self.failed.emit(msg)
             return
 
+        # 建库放在摄像头成功之后：打不开设备时不该留下一个空会话
+        if self.db_path:
+            try:
+                from eyetool.store import EyeStore
+                self.store = EyeStore(
+                    self.db_path, source='live',
+                    device=self.params.capture.device,
+                    width=self.params.capture.width,
+                    height=self.params.capture.height,
+                    fps=self.params.capture.fps,
+                    provider=getattr(self.pipe.detector, 'active_provider', ''))
+            except Exception as exc:                        # noqa: BLE001
+                # 写库失败不能拖死采集：CSV 那条路还在
+                self.store = None
+                self.db_error = str(exc)
+                self.note.emit('数据库写不了（{}），本次只存 CSV'.format(self.db_error))
+
         t0 = time.perf_counter()
         last_emit = 0.0
         n = 0
@@ -189,6 +209,13 @@ class Worker(QtCore.QThread):
                 _num(res.get('open_ratio')), _num(res.get('open_base')),
                 _num(res.get('mouth_prob')), res.get('yawn_state', ''),
                 res.get('yawns', 0)])
+            if self.store is not None:
+                try:
+                    self.store.add_sample(idx, t, res)
+                except Exception as exc:                    # noqa: BLE001
+                    self.store = None                   # 只降级一次，不再刷屏
+                    self.db_error = str(exc)
+                    self.note.emit('数据库写入失败（{}），后续只存 CSV'.format(exc))
 
             now = time.perf_counter()
             if now - last_emit < 1.0 / 30.0:
@@ -217,13 +244,41 @@ class Worker(QtCore.QThread):
             self.cap.stop()
         except Exception:                                   # noqa: BLE001
             pass
+        self._close_store()
+
+    def _close_store(self) -> None:
+        """收尾并回填会话统计。统计从 pipeline 拿，不重新扫库。"""
+        if self.store is None:
+            return
+        stats = {}
+        try:
+            last_t = float(self.rows[-1][1]) if self.rows else 0.0
+            stats['duration_sec'] = last_t
+            stats['blink_count'] = self.pipe.blink.count
+            stats['long_closures'] = self.pipe.blink.long_closures
+            stats['blink_bpm'] = self.pipe.blink.rate_per_min(last_t)
+            stats['closed_fraction'] = self.pipe.metrics.closed_fraction()
+            detector = getattr(self.pipe, '_yawn_detector', None)
+            stats['yawn_count'] = int(getattr(detector, 'count', 0) or 0)
+            pupils = [r[4] for r in self.rows if isinstance(r[4], float)]
+            stats['mean_pupil_mm'] = (sum(pupils) / len(pupils)) if pupils else None
+        except Exception:                                   # noqa: BLE001
+            stats = {}
+        try:
+            path = self.store.close(stats)
+            self.note.emit('数据库：{}'.format(path))
+        except Exception as exc:                            # noqa: BLE001
+            self.note.emit('数据库收尾失败：{}'.format(exc))
+        finally:
+            self.store = None
 
 
 class Window(QtWidgets.QMainWindow):
-    def __init__(self, params, out_dir):
+    def __init__(self, params, out_dir, db_path=''):
         super().__init__()
         self.params = params
         self.out_dir = out_dir
+        self.db_path = db_path
         os.makedirs(out_dir, exist_ok=True)
         self.setWindowTitle('眼动分析工具 · 实时')
         self.resize(1320, 800)
@@ -498,7 +553,7 @@ class Window(QtWidgets.QMainWindow):
     def _start_worker(self):
         self.transport_note = ''
         self.status.setToolTip('')
-        self.worker = Worker(self.params, self.out_dir)
+        self.worker = Worker(self.params, self.out_dir, self.db_path)
         self.worker.updated.connect(self.on_update)
         self.worker.failed.connect(self.on_fail)
         self.worker.status.connect(self.status.setText)
@@ -509,7 +564,15 @@ class Window(QtWidgets.QMainWindow):
 
     def on_note(self, text):
         """摄像头实际用的传输方式。YUYV 设备带宽有限，1080p 只有 ~14fps，
-        这时状态栏留一个常驻提示，鼠标悬停能看完整说明。"""
+        这时状态栏留一个常驻提示，鼠标悬停能看完整说明。
+
+        数据库路径这类附注不抢状态栏（会把"运行中 · MJPG"盖掉），只挂 tooltip。
+        """
+        if not ('rawvideo' in text or 'MJPG' in text or 'mjpg' in text):
+            tip = self.status.toolTip()
+            self.status.setToolTip((tip + '\n' + text).strip())
+            print('[眼动] ' + text, flush=True)
+            return
         self.transport_note = text
         self.status.setText('运行中 · ' +
                             ('YUYV' if 'rawvideo' in text else 'MJPG'))
@@ -710,6 +773,9 @@ def main():
     ap.add_argument('--height', type=int, default=0)
     ap.add_argument('--fps', type=int, default=0)
     ap.add_argument('--out', default=os.path.join(HERE, 'out', 'gui'))
+    ap.add_argument('--db', default=os.path.join(HERE, 'out', 'eye.db'),
+                    help='SQLite 路径（多次运行累积在同一个库里，默认 out/eye.db）')
+    ap.add_argument('--no-db', action='store_true', help='不写数据库，只出 CSV')
     ap.add_argument('--provider', default='auto', choices=('auto', 'cuda', 'cpu'))
     ap.add_argument('--autostart', action='store_true')
     ap.add_argument('--shot', type=float, default=0, help='N 秒后自动截图并退出（自检用）')
@@ -776,7 +842,7 @@ def main():
             '请切换到已打开的那个窗口；如果看不到，'
             '在任务管理器里结束残留的 python.exe 再试。')
         return
-    win = Window(params, args.out)
+    win = Window(params, args.out, '' if args.no_db else args.db)
     win.show()
     if args.autostart or args.shot:
         QtCore.QTimer.singleShot(400, win.toggle)

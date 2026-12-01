@@ -47,6 +47,9 @@ def main():
     ap.add_argument('--provider', default='auto', choices=('auto', 'cuda', 'cpu'))
     ap.add_argument('--no-recursive', action='store_true')
     ap.add_argument('--gray', action='store_true', help='输出灰度图（默认彩色）')
+    ap.add_argument('--db', default=os.path.join(HERE, 'out', 'eye.db'),
+                    help='写进哪个 SQLite（默认 out/eye.db，与实时界面共用）')
+    ap.add_argument('--no-db', action='store_true', help='只出 CSV，不写库')
     args = ap.parse_args()
 
     params = Params().resolve_paths(HERE)
@@ -70,6 +73,23 @@ def main():
                                         args.input,
                                         getattr(src, 'files', ['?']) and len(getattr(src, 'files', []))
                                         or '视频'))
+
+    store = None
+    if not args.no_db:
+        try:
+            from eyetool.store import EyeStore
+            is_dir = os.path.isdir(args.input)
+            store = EyeStore(
+                args.db, source='images' if is_dir else 'video',
+                device=os.path.basename(os.path.normpath(args.input)),
+                fps=float(getattr(src, 'fps', 0) or 0),
+                provider=pipe.detector.active_provider,
+                note='离线分析：%s' % args.input)
+            print('数据库: %s | 会话 %s' % (store.path, store.session))
+        except Exception as exc:                            # noqa: BLE001
+            print('数据库写不了（{}），只出 CSV'.format(exc))
+            store = None
+
     csv_path = os.path.join(out_dir, 'frames.csv')
     saved = 0
     last_res = None
@@ -95,7 +115,8 @@ def main():
                 t_first = time.perf_counter()
                 t_start = None
             _t0 = time.perf_counter()
-            res = pipe.process(frame, t if t else n / float(getattr(src, 'fps', 30.0)))
+            t_use = t if t else n / float(getattr(src, 'fps', 30.0))
+            res = pipe.process(frame, t_use)
             if n > 1:
                 proc_ms += (time.perf_counter() - _t0) * 1000.0
             last_res = res
@@ -115,6 +136,12 @@ def main():
                         round(res['bpm'], 1) if np.isfinite(res['bpm']) else '',
                         round(res['open_ratio'], 3) if np.isfinite(res.get('open_ratio', float('nan'))) else '',
                         round(res['open_base'], 3) if np.isfinite(res.get('open_base', float('nan'))) else ''])
+            if store is not None:
+                try:
+                    store.add_sample(idx, t_use, res)
+                except Exception as exc:                    # noqa: BLE001
+                    print('数据库写入失败（{}），后续只出 CSV'.format(exc))
+                    store = None
             if args.save_frames and saved < args.save_frames and idx % max(1, (args.limit or n or 50) // args.save_frames) == 1:
                 vis = annotate(frame, res, [
                     'frame %d  t=%.2fs  %s' % (idx, t, pipe.detector.active_provider),
@@ -136,6 +163,21 @@ def main():
     fps_proc = max(0, n - 1) / elapsed if elapsed > 0 else 0
     valid = pipe.metrics.validity()
     unit = 'mm' if (last_res or {}).get('unit') == 'mm' else 'px'
+    db_path = ''
+    if store is not None:
+        try:
+            db_path = store.close({
+                'duration_sec': n / float(getattr(src, 'fps', 30.0) or 30.0),
+                'blink_count': pipe.blink.count,
+                'long_closures': pipe.blink.long_closures,
+                'blink_bpm': pipe.blink.rate_per_min(n / float(getattr(src, 'fps', 30.0) or 30.0)),
+                'closed_fraction': pipe.metrics.closed_fraction(),
+                'yawn_count': int(getattr(getattr(pipe, '_yawn_detector', None), 'count', 0) or 0),
+                'mean_pupil_mm': float(np.median([d for _t, d in pipe.metrics.samples]))
+                if len(pipe.metrics.samples) else None,
+            })
+        except Exception as exc:                            # noqa: BLE001
+            print('数据库收尾失败：{}'.format(exc))
     summary = [
         '输入        %s' % args.input,
         '帧数        %d' % n,
@@ -150,11 +192,14 @@ def main():
             if len(pipe.metrics.samples) else float('nan'),
             pipe.metrics.baseline),
         '眨眼次数    %d' % pipe.blink.count,
+        '哈欠次数    %d' % int(getattr(getattr(pipe, '_yawn_detector', None), 'count', 0) or 0),
         '眨眼频率    %.1f 次/分' % (pipe.blink.rate_per_min(n / float(getattr(src, 'fps', 30.0)))),
         '平均眨眼    %.0f ms' % pipe.blink.mean_duration_ms(),
         '闭眼占比    %.1f%%' % (pipe.metrics.closed_fraction() * 100),
         'CSV         %s' % csv_path,
     ]
+    if db_path:
+        summary.append('数据库      %s' % db_path)
     text = '\n'.join(summary)
     with open(os.path.join(out_dir, 'summary.txt'), 'w', encoding='utf-8') as fh:
         fh.write(text + '\n')
