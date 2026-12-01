@@ -186,6 +186,7 @@ class Worker(QtCore.QThread):
                 max([v.get('eye_w', 0) for v in res['eyes'].values()] or [0]),
                 _num(res['d_mean']), _num(res['baseline']), _num(res['delta_pct']),
                 int(res['closed']), res['blinks'], _num(res['bpm']),
+                _num(res.get('open_ratio')), _num(res.get('open_base')),
                 _num(res.get('mouth_prob')), res.get('yawn_state', ''),
                 res.get('yawns', 0)])
 
@@ -201,6 +202,10 @@ class Worker(QtCore.QThread):
                     res['d_mean'], res['baseline'], res['delta_pct']),
                 'blinks %d   bpm %.1f   closed %s' % (
                     res['blinks'], res['bpm'], 'Y' if res['closed'] else 'n'),
+                'open %.2f  base %.2f  %s' % (
+                    res.get('open_ratio', float('nan')),
+                    res.get('open_base', float('nan')),
+                    'CLOSED' if res.get('closed') else 'open'),
                 'yawn %-12s p=%.2f  n=%d' % (
                     res.get('yawn_state', '-') or '-',
                     res.get('mouth_prob', float('nan')),
@@ -255,7 +260,8 @@ class Window(QtWidgets.QMainWindow):
                  ('base', '基线'), ('delta', '相对变化'),
                  ('blinks', '眨眼次数'), ('bpm', '眨眼频率'),
                  ('dur', '平均时长'), ('closed', '闭眼占比'),
-                 ('mouth', '张嘴概率'), ('yawns', '哈欠次数')]
+                 ('open', '眼睑开合'), ('mouth', '张嘴概率'),
+                 ('yawns', '哈欠次数')]
         for index, (key, title) in enumerate(items):
             box = QtWidgets.QVBoxLayout()
             t = QtWidgets.QLabel(title)
@@ -588,6 +594,29 @@ class Window(QtWidgets.QMainWindow):
         self.labels['blinks'].setText(str(res['blinks']))
         self.labels['bpm'].setText('%.1f' % res['bpm'] if np.isfinite(res['bpm']) else '--')
 
+        # 眼睑开合比：睁眼 0.25~0.45（个体差异大），闭眼趋近 0。
+        # 报原始比值 + 本人基线，颜色按"相对基线"分档——同一个 0.12
+        # 对基线 0.25 的人已经是快闭上了，对基线 0.45 的人还没到一半。
+        orat = res.get('open_ratio', float('nan'))
+        obase = res.get('open_base', float('nan'))
+        if np.isfinite(orat):
+            self.labels['open'].setText('%.2f' % orat)
+            tip = '眼睑开合比 %.3f（上下睑距 / 眼宽）' % orat
+            color = '#111111'
+            if np.isfinite(obase) and obase > 0:
+                rel = orat / obase
+                tip += '\n本人睁眼基线 %.3f，当前 %.0f%%' % (obase, rel * 100)
+                color = '#B03A2E' if rel < 0.55 else ('#BA7517' if rel < 0.8 else '#111111')
+            self.labels['open'].setToolTip(tip)
+            self.labels['open'].setStyleSheet(
+                'color:%s; font-size:20px; font-weight:600;' % color)
+        else:
+            self.labels['open'].setText('--')
+            self.labels['open'].setToolTip(
+                '阈值法回退时没有眼睑关键点，此项不可用（虹膜法可用）')
+            self.labels['open'].setStyleSheet(
+                'color:#7F8C8D; font-size:20px; font-weight:600;')
+
         # 哈欠：概率正常显示；嘴被遮住时显示 --，并用颜色区分状态
         prob = res.get('mouth_prob', float('nan'))
         state = res.get('yawn_state', '') or ''
@@ -627,6 +656,7 @@ class Window(QtWidgets.QMainWindow):
             w = csv.writer(fh)
             w.writerow(['frame', 't', 'face_ok', 'eye_w', 'd_mean',
                         'baseline', 'delta', 'closed', 'blinks', 'bpm',
+                        'open_ratio', 'open_base',
                         'mouth_prob', 'yawn_state', 'yawns'])
             w.writerows(self.worker.rows)
         self.status.setText('CSV: ' + os.path.basename(path))

@@ -117,6 +117,7 @@ class EyePipeline:
         res = {'face_ok': False, 'boxes': [], 'eyes': {}, 'closed': False,
                'd_mean': float('nan'), 'baseline': float('nan'),
                'delta_pct': float('nan'), 'bpm': float('nan'),
+               'open_ratio': float('nan'), 'open_base': float('nan'),
                'blinks': self.blink.count, 'blink_event': None,
                'face_box': None, 'kps': None}
 
@@ -345,6 +346,12 @@ class EyePipeline:
             if len(self._open_hist) > 300:
                 del self._open_hist[:-300]
             base = float(np.percentile(self._open_hist, 90))     # 本人睁眼基线
+            # 暴露出去给界面/CSV：开合比是"上睑到下睑的距离 / 眼宽"，
+            # 睁眼时 0.25~0.45（个体差异大），闭眼时趋近 0。
+            # 报原始比值 + 本人基线，比单报百分比更好判断——
+            # 0.12 到底是半闭还是快闭上，要看它相对自己的基线在哪。
+            res['open_ratio'] = o
+            res['open_base'] = base
             enter = float(getattr(self.p.blink, 'open_ratio_enter', 0.55)) * base
             leave = float(getattr(self.p.blink, 'open_ratio_exit', 0.75)) * base
             if self._eyes_closed:

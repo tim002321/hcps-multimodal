@@ -85,7 +85,7 @@ def main():
         w.writerow(['frame', 't_sec', 'face_ok', 'eye_w_px',
                     'd_a', 'conf_a', 'd_b', 'conf_b', 'd_mean',
                     'baseline_px', 'delta_pct', 'closed',
-                    'blinks', 'bpm'])
+                    'blinks', 'bpm', 'open_ratio', 'open_base'])
         while True:
             frame, idx, t = src.read()
             if frame is None:
@@ -112,7 +112,9 @@ def main():
                         round(res['baseline'], 2) if np.isfinite(res['baseline']) else '',
                         round(res['delta_pct'], 2) if np.isfinite(res['delta_pct']) else '',
                         int(res['closed']), res['blinks'],
-                        round(res['bpm'], 1) if np.isfinite(res['bpm']) else ''])
+                        round(res['bpm'], 1) if np.isfinite(res['bpm']) else '',
+                        round(res['open_ratio'], 3) if np.isfinite(res.get('open_ratio', float('nan'))) else '',
+                        round(res['open_base'], 3) if np.isfinite(res.get('open_base', float('nan'))) else ''])
             if args.save_frames and saved < args.save_frames and idx % max(1, (args.limit or n or 50) // args.save_frames) == 1:
                 vis = annotate(frame, res, [
                     'frame %d  t=%.2fs  %s' % (idx, t, pipe.detector.active_provider),
