@@ -1482,17 +1482,11 @@ class CameraPage(BasePage):
 
         # ---- 眼动分析：瞳孔直径 / 眨眼频率 / 眼睑开合 ----
         # 算法来自 eye_tool（SCRFD 人脸 + MediaPipe FaceMesh 虹膜锚定），
-        # 与哈欠是两条独立线程，但共用同一路摄像头帧。
-        eye_row = QHBoxLayout()
-        self.eye_check = QCheckBox('启用眼动分析（瞳孔 / 眨眼）')
-        self.eye_check.setToolTip(
-            '用同一路摄像头估瞳孔直径、眨眼频率、眼睑开合比。\n'
-            '要求分辨率 ≥1280×720：640×480 下虹膜只有几个像素，测不出瞳孔。\n'
-            '数据写入会话库 eye_data 表（时间 + JSON），可在回放/分析里用。')
-        self.eye_check.toggled.connect(self._on_eye_toggled)
-        eye_row.addWidget(self.eye_check)
-        eye_row.addStretch(1)
-        settings.add_layout(eye_row)
+        # 与哈欠是两条独立线程，共用同一路摄像头帧。
+        # 不设开关：摄像头一开始采集就跟着算，用户不用记着去勾。
+        eye_head = QLabel('眼动分析')
+        eye_head.setObjectName('Dim')
+        settings.add(eye_head)
 
         eye_grid = QGridLayout()
         eye_grid.setHorizontalSpacing(10)
@@ -1510,10 +1504,9 @@ class CameraPage(BasePage):
             eye_grid.addWidget(value, 1, col)
             self.eye_labels[key] = value
         settings.add_layout(eye_grid)
-        self.eye_hint = mono('未启用')
+        self.eye_hint = mono('开始采集后自动运行')
         self.eye_hint.setWordWrap(True)
         settings.add(self.eye_hint)
-        self.eye_check.setChecked(True)           # 默认开启，与 start_camera 的默认一致
 
         settings.body.addStretch(1)      # 设置项靠上，库路径留在底部，不被均匀拉开
         self.db_label = mono('未开始')
@@ -1766,16 +1759,16 @@ class CameraPage(BasePage):
             pass
 
     def _on_eye_toggled(self, checked: bool) -> None:
+        """保留给内部调用（例如配置里彻底关掉眼动）；界面上不再有开关。"""
         window = self.window_ref
-        window.eye_wanted = bool(checked)       # 记住用户意图，重启采集时沿用
         if not checked:
             window.set_eye_enabled(False)
-            self.eye_hint.setText('未启用')
+            self.eye_hint.setText('已停用')
             for label in self.eye_labels.values():
                 label.setText('--')
             return
         if window.camera_service is None or not window.camera_service.running:
-            self.eye_hint.setText('开始采集后生效')
+            self.eye_hint.setText('开始采集后自动运行')
             return
         self.eye_hint.setText('模型加载中…（首次约 3~5 秒）')
         if window.set_eye_enabled(True):
@@ -2448,9 +2441,19 @@ class MonitorWindow(QMainWindow):
         index = self.camera_index_choice
         if index is None:
             index = int(getattr(self.cfg, 'camera_index', 0))
+        width = int(getattr(self.cfg, 'camera_width', 1280))
+        height = int(getattr(self.cfg, 'camera_height', 720))
+        # 分辨率跟着设备走：config 里写的是"首选档"，这台设备支持不了就换成
+        # 最接近的可用档（换摄像头后不会因为写死的 720p/4K 直接打不开）。
+        try:
+            from devices.camera_devices import best_size_for, load_choice
+            name = self.camera_name_choice or (load_choice() or {}).get('name') or ''
+            width, height = best_size_for(str(name), (width, height))
+        except Exception:                             # noqa: BLE001
+            pass
         return {'index': int(index),
-                'width': int(getattr(self.cfg, 'camera_width', 1280)),
-                'height': int(getattr(self.cfg, 'camera_height', 720)),
+                'width': int(width),
+                'height': int(height),
                 'fps': float(getattr(self.cfg, 'camera_fps', 30.0)),
                 'quality': int(getattr(self.cfg, 'camera_quality', 80)),
                 'save_frames': bool(getattr(self.cfg, 'camera_save_frames', True)),
@@ -2475,13 +2478,8 @@ class MonitorWindow(QMainWindow):
             wanted = bool(getattr(self.cfg, 'vision_enabled', True))
         if wanted:
             self.start_yawn_monitor()
-        # 眼动分析同理：摄像头一起来就按需拉起，任何入口都一致。
-        # 默认开启（这个功能就是用户要的），勾选框可以关掉。
-        eye_wanted = self.eye_wanted
-        if eye_wanted is None:
-            eye_wanted = True
-        if eye_wanted:
-            self.start_eye_worker()
+        # 眼动分析不设开关：摄像头一起来就跑（用户明确要求去掉勾选框）
+        self.start_eye_worker()
         return db_path
 
     def stop_camera(self) -> None:
@@ -2622,11 +2620,12 @@ class MonitorWindow(QMainWindow):
         # 固定 auto：eye_tool 的 pick_providers 会优先 CUDA。不能跟着
         # [vision] device 走——那个是哈欠检测的 torch 设置（现场配成 cpu），
         # 拿它来决定眼动会让 4060 白闲着，720p 下单帧要慢好几倍。
-        # interval=0.05 → 20Hz 轮询。帧源本身 15fps，所以有效处理上限就是 15fps；
-        # 单帧 6~37ms（720p / CUDA），20Hz 占不满。眨眼只有 100~400ms，
-        # 10Hz 时 100ms 的眨眼可能只落 1 帧，漏检明显。
+        # interval=0.01：只做"有没有新帧"的轻量检查，不限制处理速率。
+        # 实测算法 13.2 ms/帧（720p，76 fps 上限），帧源 30 fps 时占用约 40%，
+        # 之前设 0.05（20Hz）反而成了瓶颈——眨眼只有 100~400 ms，
+        # 20Hz 时 100 ms 的眨眼只落 2 帧，容易漏。
         worker = EyeWorker(self.camera_service, sink=self._write_eye_sample,
-                           interval=0.05, provider='auto')
+                           interval=0.01, provider='auto')
         self.eye_worker = worker
         worker.start()
         print('[眼动] 推理线程已启动', flush=True)

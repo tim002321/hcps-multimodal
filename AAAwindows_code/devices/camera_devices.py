@@ -226,6 +226,48 @@ def recommend_mode(modes: List[Dict[str, object]], min_fps: float = 15.0):
     return max(usable, key=lambda m: int(m['width']) * int(m['height']))
 
 
+# 探测结果缓存：default_camera_config 每次启动都要问一遍，
+# ffmpeg 一次 0.3~1 秒，不缓存会让"点开始采集"明显卡一下。
+_SIZE_CACHE: Dict[str, tuple] = {}
+_SIZE_CACHE_TTL = 300.0
+
+
+def probe_resolutions_cached(device: str, ttl: float = _SIZE_CACHE_TTL):
+    """带缓存的 probe_resolutions（同一台设备 5 分钟内不重复问）。"""
+    import time as _time
+    now = _time.time()
+    hit = _SIZE_CACHE.get(device)
+    if hit and now - hit[1] < ttl:
+        return hit[0]
+    modes = probe_resolutions(device)
+    _SIZE_CACHE[device] = (modes, now)
+    return modes
+
+
+def best_size_for(device: str, want: tuple, modes=None) -> tuple:
+    """这台设备不支持 want 时，换成**面积最接近**的可用档。
+
+    为什么要换：分辨率写死在 config 里，换一台摄像头就可能开不了
+    （报 Could not set video options），而用户此时还没进摄像头页、看不到下拉。
+    这里在启动前按设备真实能力校正一次，采集参数永远落在它能用的档上。
+
+    探测失败（ffmpeg 不在 / 设备被占用）就原样返回，让上层去报真实错误。
+    """
+    try:
+        if not device:
+            return want
+        modes = modes if modes is not None else probe_resolutions_cached(device)
+        if not modes:
+            return want
+        sizes = [(int(m['width']), int(m['height'])) for m in modes]
+        if tuple(want) in sizes:
+            return tuple(want)
+        target = int(want[0]) * int(want[1])
+        return min(sizes, key=lambda s: abs(s[0] * s[1] - target))
+    except Exception:                                     # noqa: BLE001
+        return want
+
+
 def pick_display_modes(modes: List[Dict[str, object]], keep=None,
                        min_fps: float = 15.0, limit: int = 4) -> List[Dict[str, object]]:
     """探测结果 → 下拉里真正要显示的几档。
