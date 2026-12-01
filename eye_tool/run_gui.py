@@ -428,6 +428,10 @@ class Window(QtWidgets.QMainWindow):
         self._modes_cache = {}           # 设备名 → 模式列表，避免反复探测
         self._pending_size_device = ''   # 探测进行中又换了设备，结束后补探
         self._sizes_ready = False
+        # 分辨率探测的看门狗：9 秒没有结果就强制给结论，杜绝"一直探测中"
+        self._size_watchdog = QtCore.QTimer(self)
+        self._size_watchdog.setSingleShot(True)
+        self._size_watchdog.timeout.connect(self._on_size_timeout)
         # 这台设备的分辨率是否可用（探测成功才允许选）。采集进行中再叠加"锁定"。
         self._size_available = False
         # 先按当前参数占位，扫描结果回来再按设备实际能力重填
@@ -464,6 +468,7 @@ class Window(QtWidgets.QMainWindow):
         if not self._devices:
             # 关键：这里不能只写状态栏就 return —— 分辨率下拉还停在"探测中…"，
             # 看起来像一直卡住。扫不到设备就等于问不出它支持什么，直接给结论。
+            self._size_watchdog.stop()
             self.status.setText('没扫到摄像头：检查 USB / 是否被别的程序独占 / 点「刷新」重试')
             self._build_size_combo([], '没扫到摄像头，无法确定它支持哪些分辨率。\n'
                                        '检查 USB、是否被别的程序独占（相机 App、另一个眼动工具实例），'
@@ -534,11 +539,27 @@ class Window(QtWidgets.QMainWindow):
         self.combo_size.clear()
         self.combo_size.addItem('探测中…', None)
         self.combo_size.setToolTip('正在问这台摄像头支持哪些分辨率…（最多 6 秒）')
+        self._size_watchdog.start(9000)        # 兜底：无论哪条链路卡住都要给结论
         self._size_thread = SizeProbe(self.params.capture.ffmpeg, device, self)
         self._size_thread.done.connect(self._on_sizes)
         self._size_thread.start()
 
+    def _on_size_timeout(self):
+        """兜底：9 秒还没拿到结果，就不能再让界面停在"探测中…"。
+
+        最常見的原因是**摄像头被别的程序占着**（相机 App、另一个眼动工具实例、
+        主程序正在采集）——此时 `-list_options` 要打开设备，ffmpeg 会一直等，
+        subprocess 的超时在个别驱动上也不一定及时生效。
+        """
+        if self.combo_size.currentData() is not None:
+            return                              # 已经有结果了，只是定时器晚到
+        self._build_size_combo([], (
+            '探测超时（9 秒）：这台摄像头很可能正被别的程序占用。\n'
+            '关掉相机 App / 其它眼动工具窗口 / 正在采集的主程序，再点「刷新」。'))
+        self.status.setText('分辨率探测超时：摄像头可能被别的程序占用，先锁定当前设置')
+
     def _on_sizes(self, device, modes):
+        self._size_watchdog.stop()
         if modes:
             self._modes_cache[device] = modes
         # 空结果也交给 _build_size_combo：它会锁定当前档并禁用下拉，
@@ -568,6 +589,7 @@ class Window(QtWidgets.QMainWindow):
 
         if not all_modes:
             self._size_available = False
+            self._size_watchdog.stop()
             combo.clear()
             combo.addItem('%d×%d（无法探测）' % (int(self.params.capture.width),
                                                  int(self.params.capture.height)),
@@ -576,9 +598,9 @@ class Window(QtWidgets.QMainWindow):
             combo.setEnabled(False)
             combo.blockSignals(False)
             combo.setToolTip(reason or (
-                '没能从这台设备读到支持的分辨率（ffmpeg 不在、设备被占用、\n'
-                '或驱动不报告能力），所以只保留当前设置，不给选。\n'
-                '确认 ffmpeg 可用后点「刷新」重试。'))
+                '没能从这台设备读到支持的分辨率。最常见的原因是它正被别的程序占用\n'
+                '（相机 App / 另一个眼动工具窗口 / 正在采集的主程序），其次是 ffmpeg 不可用。\n'
+                '关掉占用方后点「刷新」重试；当前设置仍可正常采集。'))
             self._size_modes = []
             self._all_modes = []
             return
