@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>实时数据看板</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">实时数据看板<small id="version"></small></div>
+
+    <label class="field">会话
+      <select id="sessions" aria-label="选择会话"></select>
+    </label>
+    <button id="refresh-sessions" title="重新拉取会话列表">刷新</button>
+
+    <div class="spacer"></div>
+
+    <span class="pill" title="SSE 长连接状态">
+      <span class="dot" id="conn-dot"></span><span id="conn-text">未连接</span>
+    </span>
+    <span class="pill" id="chan-pill">0 个通道</span>
+    <label class="field">窗口
+      <select id="window">
+        <option value="30">30 秒</option>
+        <option value="60" selected>60 秒</option>
+        <option value="300">5 分钟</option>
+      </select>
+    </label>
+    <button id="pause">暂停</button>
+  </header>
+
+  <main class="layout">
+    <section class="card">
+      <h2>实时曲线<span class="hint" id="point-hint"></span></h2>
+      <div class="chart-wrap">
+        <canvas id="chart"></canvas>
+        <div class="empty" id="empty">
+          <strong id="empty-title">还没有数据</strong>
+          <div id="empty-body">
+            用主程序上报，或先跑模拟器生成一路数据：<br />
+            <code>python simulate.py</code>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <aside class="side">
+      <section class="card">
+        <h2>通道统计</h2>
+        <div class="channels" id="channels"></div>
+        <div class="stats" id="stats"></div>
+      </section>
+
+      <section class="card">
+        <h2>上传文件</h2>
+        <div class="upload">
+          <div class="row">
+            <input type="file" id="file" aria-label="选择文件" />
+            <button id="upload-btn" class="primary" disabled>上传</button>
+          </div>
+          <div class="progress" id="progress"><i></i></div>
+          <div class="hint" id="upload-hint">视频 / CSV / 图片，单个不超过服务端上限</div>
+        </div>
+      </section>
+
+      <section class="card" style="flex:1;min-height:120px;">
+        <h2>本会话文件</h2>
+        <ul class="files" id="files"></ul>
+      </section>
+    </aside>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="/vendor/chart.umd.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
