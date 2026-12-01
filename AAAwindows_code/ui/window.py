@@ -1343,15 +1343,13 @@ class CameraPage(BasePage):
     subtitle = ''
 
     def build(self) -> None:
+        # 顶部只留状态胶囊。原来这里排了「已入库帧 / 库大小 / 疲劳状态 / 哈欠次数」
+        # 四块——帧数和库大小对现场没用，疲劳状态是识别结论、且和下面的读数重复，
+        # 全去掉，采集概况只保留一颗状态灯。
         tiles = QHBoxLayout()
         tiles.setSpacing(8)
-        self.tile_frames = StatTile('已入库帧', '帧', '0', theme.PALETTE['red'])
-        self.tile_size = StatTile('库大小', 'MB', '0.0', theme.PALETTE['red'])
-        self.tile_fatigue = StatTile('疲劳状态', '', '—', theme.PALETTE['text_dim'])
-        self.tile_yawn = StatTile('哈欠次数', '次', '0', theme.PALETTE['red'])
-        for tile in (self.tile_frames, self.tile_size, self.tile_fatigue, self.tile_yawn):
-            tiles.addWidget(tile, 1)
         self.status_pill = pill('未开始', theme.PALETTE['text_dim'], '#F0F0F0', '#B0B0B0')
+        tiles.addStretch(1)
         tiles.addWidget(self.status_pill, 0)
         self.content.addLayout(tiles)
 
@@ -1361,7 +1359,9 @@ class CameraPage(BasePage):
         preview_card = Card('实时预览')
         self.preview = QLabel('摄像头未启动')
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumHeight(420)
+        # 原来 420：加上下面的指标条和状态行，在 1080p 屏（150% 缩放）下
+        # 总高度超过内容区，指标条被底部工具栏压住看不见。改小让布局能收。
+        self.preview.setMinimumHeight(240)
         self.preview.setStyleSheet('background-color: #101010; color: #C8C8C8;'
                                    f' border: 1px solid #808080; font-size: {theme.pt(theme.FS_NAV)};')
         preview_card.add(self.preview, 1)
@@ -1462,58 +1462,40 @@ class CameraPage(BasePage):
         buttons.addWidget(open_dir)
         settings.add_layout(buttons)
 
-        # 打哈欠检测开关：默认状态由 config.ini 的 [vision] enabled 决定（开箱为开启）。
-        # 模型在「开始采集」之后才加载，避免没开摄像头就先占显存。
-        yawn_row = QHBoxLayout()
-        self.yawn_check = QCheckBox('启用打哈欠检测')
-        self.yawn_check.setToolTip(
-            '只识别画面中间那一个人：脸中心落在中间 50% 宽度内才计入，\n'
-            '旁边的人（同事、路过的人）不会被当成被试。\n'
-            '宽度可在 config.ini 的 [vision] center_band 调整。')
-        self.yawn_check.toggled.connect(self._on_yawn_toggled)
-        yawn_row.addWidget(self.yawn_check)
-        yawn_row.addStretch(1)
-        settings.add_layout(yawn_row)
-        self.yawn_hint = mono('未启用')
-        self.yawn_hint.setWordWrap(True)
-        settings.add(self.yawn_hint)
-        if getattr(Config.load(), 'vision_enabled', False):
-            self.yawn_check.setChecked(True)      # 触发 _on_yawn_toggled，提示「开始采集后生效」
-
-        # ---- 眼动分析：瞳孔直径 / 眨眼频率 / 眼睑开合 ----
-        # 算法来自 eye_tool（SCRFD 人脸 + MediaPipe FaceMesh 虹膜锚定），
-        # 与哈欠是两条独立线程，共用同一路摄像头帧。
-        # 不设开关：摄像头一开始采集就跟着算，用户不用记着去勾。
-        eye_head = QLabel('眼动分析')
-        eye_head.setObjectName('Dim')
-        settings.add(eye_head)
-
-        eye_grid = QGridLayout()
-        eye_grid.setHorizontalSpacing(10)
-        eye_grid.setVerticalSpacing(2)
-        self.eye_labels: Dict[str, QLabel] = {}
-        self._eye_cache: Dict[str, tuple] = {}      # 最近一次有效值（防读数闪）
-        for col, (key, title) in enumerate((('pupil', '瞳孔直径'),
-                                            ('bpm', '眨眼频率'),
-                                            ('blinks', '眨眼次数'),
-                                            ('open', '眼睑开合'))):
-            head = QLabel(title)
-            head.setObjectName('Dim')
-            value = mono('--')
-            eye_grid.addWidget(head, 0, col)
-            eye_grid.addWidget(value, 1, col)
-            self.eye_labels[key] = value
-        settings.add_layout(eye_grid)
-        self.eye_hint = mono('开始采集后自动运行')
-        self.eye_hint.setWordWrap(True)
-        settings.add(self.eye_hint)
-
-        settings.body.addStretch(1)      # 设置项靠上，库路径留在底部，不被均匀拉开
+        # 识别读数统一放到预览下方的指标条里（见 build 末尾），
+        # 采集设置卡只留参数与按钮，避免右侧 300px 里堆十几行文字。
+        settings.body.addStretch(1)
         self.db_label = mono('未开始')
-        self.db_label.setWordWrap(True)
+        self.db_label.setWordWrap(False)      # 一行，超出用省略号（完整路径在 tooltip）
         settings.add(self.db_label)
         body.addWidget(settings, 1)
         self.content.addLayout(body, 1)
+
+        # ---- 识别读数条 ----
+        # 原来的做法是把哈欠/眼动塞进右侧设置卡，300px 宽里挤了 4 列小字和一串
+        # 路径，看着乱。改成预览下方的一条指标带：与页面顶部那排 StatTile 同一套
+        # 组件、同样间距，视觉上是一整条数据栏。
+        self._eye_cache: Dict[str, tuple] = {}      # 最近一次有效值（防读数闪）
+        reading = QHBoxLayout()
+        reading.setSpacing(8)
+        self.tile_yawn = StatTile('哈欠次数', '次', '0', theme.PALETTE['red'])
+        self.tile_yawn_prob = StatTile('张口概率', '', '—', theme.PALETTE['text_dim'])
+        self.tile_yawn_prob.setToolTip(
+            '只识别画面中间那一个人：脸中心落在中间 50% 宽度内才计入，\n'
+            '旁边的人（同事、路过的人）不会被当成被试。\n'
+            '宽度可在 config.ini 的 [vision] center_band 调整。')
+        self.tile_pupil = StatTile('瞳孔直径', 'mm', '—', theme.PALETTE['blue'])
+        self.tile_bpm = StatTile('眨眼频率', '次/分', '—', theme.PALETTE['blue'])
+        self.tile_blinks = StatTile('眨眼次数', '次', '0', theme.PALETTE['red'])
+        self.tile_open = StatTile('眼睑开合', '', '—', theme.PALETTE['blue'])
+        for tile in (self.tile_yawn, self.tile_yawn_prob, self.tile_pupil,
+                     self.tile_bpm, self.tile_blinks, self.tile_open):
+            reading.addWidget(tile, 1)
+        self.content.addLayout(reading)
+
+        self.eye_hint = mono('开始采集后自动运行')
+        self.eye_hint.setWordWrap(False)
+        self.content.addWidget(self.eye_hint)
 
         self.preview_timer = QTimer(self)
         self.preview_timer.timeout.connect(self._refresh_preview)
@@ -1701,14 +1683,23 @@ class CameraPage(BasePage):
             self.db_label.setText(str(exc))
             self.frame_label.setText('启动失败：{}'.format(exc))
             return
-        self.db_label.setText('索引库：{}\n图片：{}'.format(
-            db_path, window.camera_service.frames_dir))
+        # 只显示录像目录这一行；索引库路径对现场没用（库在 data/ 下，
+        # 「打开数据库目录」按钮能直达），原来三行路径把设置卡撑满了。
+        video = ''
+        try:
+            video = window.camera_service.stats().get('video_path') or ''
+        except Exception:                             # noqa: BLE001
+            pass
+        if video:
+            folder = os.path.basename(os.path.dirname(video))
+            self.db_label.setText('录像  {}/{}'.format(folder, os.path.basename(video)))
+            self.db_label.setToolTip(video)
+        else:
+            self.db_label.setText('录像  （未开启）')
+            self.db_label.setToolTip('')
         self.start_button.setText('停止采集')
         self.start_button.setObjectName('Danger')
         self.start_button.setStyle(self.start_button.style())
-        # 勾了「启用打哈欠检测」就在采集启动后加载模型（首次约 2~5 秒）
-        if self.yawn_check.isChecked():
-            self._on_yawn_toggled(True)
 
     def _restart_camera(self) -> None:
         """运行中换了设备/分辨率：停掉再按新参数起来。
@@ -1737,20 +1728,19 @@ class CameraPage(BasePage):
         timer.start(600)
 
     def _on_yawn_toggled(self, checked: bool) -> None:
+        """保留给内部/脚本调用；界面上已经没有这个开关了。
+
+        摄像头一起来就自动跑哈欠和眼动（用户要求去掉两处勾选框），
+        统一由 MonitorWindow.start_camera() 拉起。
+        """
         window = self.window_ref
         window.yawn_wanted = bool(checked)      # 记住用户意图，重启采集时沿用
         if not checked:
             window.set_yawn_enabled(False)
-            self.yawn_hint.setText('未启用')
             return
         if window.camera_service is None or not window.camera_service.running:
-            self.yawn_hint.setText('开始采集后生效')
             return
-        self.yawn_hint.setText('模型加载中…')
-        if window.set_yawn_enabled(True):
-            self.yawn_hint.setText('正在初始化')
-        else:
-            self.yawn_hint.setText('启动失败：请先开始采集')
+        window.set_yawn_enabled(True)
 
     def _open_dir(self) -> None:
         try:
@@ -1759,29 +1749,26 @@ class CameraPage(BasePage):
             pass
 
     def _on_eye_toggled(self, checked: bool) -> None:
-        """保留给内部调用（例如配置里彻底关掉眼动）；界面上不再有开关。"""
+        """保留给内部调用；界面上不再有开关（采集一开始就自动跑）。"""
         window = self.window_ref
         if not checked:
             window.set_eye_enabled(False)
-            self.eye_hint.setText('已停用')
-            for label in self.eye_labels.values():
-                label.setText('--')
+            for tile in (self.tile_pupil, self.tile_bpm, self.tile_blinks,
+                         self.tile_open):
+                tile.set_value('—', accent=theme.PALETTE['text_dim'])
+            self.eye_hint.setText('眼动 · 已停用')
             return
         if window.camera_service is None or not window.camera_service.running:
-            self.eye_hint.setText('开始采集后自动运行')
+            self.eye_hint.setText('眼动 · 开始采集后自动运行')
             return
-        self.eye_hint.setText('模型加载中…（首次约 3~5 秒）')
-        if window.set_eye_enabled(True):
-            self.eye_hint.setText('正在初始化')
-        else:
-            self.eye_hint.setText('启动失败：请先开始采集')
+        window.set_eye_enabled(True)
 
     def _refresh_eye(self) -> None:
-        """把眼动线程的快照刷到指标上。由预览定时器节流调用。"""
+        """把眼动线程的快照刷到指标块上。由预览定时器节流调用。"""
         window = self.window_ref
         worker = getattr(window, 'eye_worker', None)
-        # 快照由线程自己写、这里只读。window.eye_state 只是"是否启用"的占位，
-        # 读它永远拿到初始值（之前就是这么写的，界面一直显示"--"）。
+        # 快照由线程自己写、这里只读。不要读 window.eye_state —— 那是"是否启用"
+        # 的占位对象，永远停在初始值（之前踩过，界面一直显示 "--"）。
         state = worker.snapshot() if worker is not None else None
         if state is None or not (state.running or state.loading):
             return
@@ -1799,35 +1786,42 @@ class CameraPage(BasePage):
             hit = self._eye_cache.get(key)
             if hit and time.time() - hit[1] <= hold:
                 return pattern % hit[0]
-            return '--'
+            return '—'
 
-        state_pupil = keep(state.pupil_mm, 'pupil', '%.2f mm')
-        state_bpm = keep(state.bpm, 'bpm', '%.1f 次/分')
-        self.eye_labels['pupil'].setText(state_pupil)
-        self.eye_labels['bpm'].setText(state_bpm)
-        self.eye_labels['blinks'].setText(str(state.blinks))
-        self.eye_labels['open'].setText(keep(state.open_ratio, 'open', '%.2f'))
+        dim = theme.PALETTE['text_dim']
+        blue = theme.PALETTE['blue']
+        self.tile_pupil.set_value(keep(state.pupil_mm, 'pupil', '%.2f'),
+                                  accent=blue if math.isfinite(state.pupil_mm) else dim)
+        self.tile_bpm.set_value(keep(state.bpm, 'bpm', '%.1f'),
+                                accent=blue if math.isfinite(state.bpm) else dim)
+        self.tile_blinks.set_value(str(state.blinks), accent=theme.PALETTE['red'])
+        self.tile_open.set_value(keep(state.open_ratio, 'open', '%.2f'),
+                                 accent=blue if math.isfinite(state.open_ratio) else dim)
 
         if state.error:
-            self.eye_hint.setText(state.error)
+            self.eye_hint.setText('眼动 · ' + state.error[:70])
             return
         if state.loading:
-            self.eye_hint.setText('模型加载中…')
+            self.eye_hint.setText('眼动 · 模型加载中…')
             return
         if not state.face_ok:
-            self.eye_hint.setText('画面里没检测到人脸（或已离开）')
+            self.eye_hint.setText('眼动 · 画面里没检测到人脸（或已离开）')
             return
         if not math.isfinite(state.pupil_mm):
             # 有脸但测不到瞳孔：绝大多数是分辨率不够，虹膜太小
             width = int(getattr(window, 'camera_config', {}).get('width', 0) or 0)
             if width and width < 1280:
                 self.eye_hint.setText(
-                    '测不到瞳孔：当前 %d×%d 分辨率不够，改成 1280×720 后再试'
+                    '眼动 · 当前 %d×%d 分辨率不够，改成 1280×720 才能测瞳孔'
                     % (width, int(window.camera_config.get('height', 0) or 0)))
             else:
-                self.eye_hint.setText('测不到瞳孔：正对镜头、别低头，或光线太暗')
+                self.eye_hint.setText('眼动 · 测不到瞳孔：正对镜头、别低头，或光线太暗')
             return
-        self.eye_hint.setText('运行中 · %s · %.1f fps' % (state.provider, state.fps))
+        provider = (state.provider or '推理中').replace('ExecutionProvider', '')
+        self.eye_hint.setText('眼动 · {} · {:.1f} fps · {:.0f} ms'.format(
+            provider, state.fps, state.last_ms))
+        self.eye_hint.setToolTip('眼动分析：瞳孔直径、眨眼频率、眼睑开合\n'
+                                 '后端 {} · 数据写入会话库 eye_data 表'.format(state.provider))
 
     # ------------------------------------------------------------- 刷新
     def _refresh_preview(self) -> None:
@@ -1923,22 +1917,23 @@ class CameraPage(BasePage):
         if service is None:
             return
         stats = service.stats()
-        # 图片和视频已经从库里挪到文件夹，这里三行都写清楚，方便现场直接去看
-        lines = ['索引库：' + stats['db_path']]
-        if stats.get('frames_dir'):
-            lines.append('图片：{}（{} 张）'.format(stats['frames_dir'], stats.get('files', 0)))
-        if stats.get('video_path'):
-            lines.append('录像：' + stats['video_path'])
-        self.db_label.setText('\n'.join(lines))
-        self.tile_frames.set_value(str(stats['written']))
-        # 体积按「索引库 + 图片目录 + 录像」合计，单看库文件会是 0.0 MB
-        self.tile_size.set_value(f'{stats["total_bytes"] / 1024 / 1024:.1f}')
+        # 设置卡里只留一行录像（索引库路径对现场没用，「打开数据库目录」能直达）。
+        # 完整路径放 tooltip，避免 300px 宽里折成三行。
+        video = stats.get('video_path') or ''
+        if video:
+            self.db_label.setText('录像  {}/{}'.format(
+                os.path.basename(os.path.dirname(video)), os.path.basename(video)))
+            self.db_label.setToolTip(video)
+        else:
+            self.db_label.setText('录像  （未开启）')
+            self.db_label.setToolTip('')
         if stats.get('error'):
             self.status_pill.setText(stats['error'])
         elif service.running and stats['frames'] > 0:
             # frames == 0 时别抢 pill：首帧还没到，_refresh_preview 会显示
             # 「正在打开…（已等 N 秒）」/「无画面」，这里覆盖会来回闪
-            self.status_pill.setText(f'采集中 {stats["frames"]} 帧')
+            # 不显示帧数：现场只看"在不在采"，具体帧数在预览下方那行
+            self.status_pill.setText('采集中')
         # 按钮状态跟实际采集状态同步（由「设备准备」启动时也能看到"停止采集"）
         running = service.running
         want_text = '停止采集' if running else '开始采集'
@@ -1970,42 +1965,43 @@ class CameraPage(BasePage):
         }
 
         if snapshot.error:
-            self.tile_fatigue.set_value('异常', accent=theme.PALETTE['red'])
-            self.yawn_hint.setText(snapshot.error)
+            self.tile_yawn_prob.set_value('—', note=snapshot.error[:48],
+                                          accent=theme.PALETTE['red'])
             return
 
         if snapshot.loading:
-            self.tile_fatigue.set_value('加载中', accent=theme.PALETTE['text_dim'])
-            self.yawn_hint.setText('模型加载中…')
+            self.tile_yawn_prob.set_value('—', note='模型加载中…',
+                                          accent=theme.PALETTE['text_dim'])
             return
 
         if not snapshot.running:
-            self.tile_fatigue.set_value('—', accent=theme.PALETTE['text_dim'])
-            if self.yawn_check.isChecked():
-                self.yawn_hint.setText('未运行（开始采集后生效）')
+            self.tile_yawn_prob.set_value('—', note='未运行',
+                                          accent=theme.PALETTE['text_dim'])
             return
 
-        self.tile_fatigue.set_value(
-            '{}/{}'.format(snapshot.state_text, snapshot.fatigue_text),
-            accent=colors.get(snapshot.state, theme.PALETTE['text_dim']))
         self.tile_yawn.set_value(str(snapshot.yawn_count),
                                  accent=fatigue_colors.get(snapshot.fatigue,
                                                            theme.PALETTE['red']))
         if snapshot.state == 'mouth_hidden':
             # 这一帧没有张口概率，别显示 -1.00 / 0.00 误导人
-            detail = '{} · 嘴不可见 · {:.1f}fps · {:.0f}ms'.format(
-                snapshot.backend or '推理中', snapshot.fps, snapshot.latency_ms)
+            prob_text = '—'
+            detail = '嘴不可见 · {:.1f}fps'.format(snapshot.fps)
             if snapshot.gate_reason and snapshot.gate_reason != 'low_conf':
                 detail += ' · {}'.format(snapshot.gate_reason)
         else:
-            detail = '{} · 张口 {:.2f} · {:.1f}fps · {:.0f}ms'.format(
-                snapshot.backend or '推理中', snapshot.prob, snapshot.fps,
-                snapshot.latency_ms)
+            prob_text = '{:.2f}'.format(snapshot.prob)
+            detail = '{:.1f}fps · {:.0f}ms'.format(snapshot.fps, snapshot.latency_ms)
         if snapshot.hidden_ratio >= 0.01:
-            detail += ' · 本秒低头 {:.0f}%'.format(snapshot.hidden_ratio * 100)
+            detail += ' · 低头 {:.0f}%'.format(snapshot.hidden_ratio * 100)
         if snapshot.state == 'no_face':
-            detail += ' · 未检测到人脸'
-        self.yawn_hint.setText(detail)
+            detail += ' · 无人脸'
+        # 指标块只有 ~140px 宽，注释要短；模型名/后端放 tooltip
+        self.tile_yawn_prob.setToolTip(
+            '打哈欠检测 · 后端 {} · 只识别画面中间那一个人\n'
+            '阈值与时长在 config.ini 的 [vision] 段'.format(snapshot.backend or '推理中'))
+        self.tile_yawn_prob.set_value(
+            prob_text, note=detail,
+            accent=colors.get(snapshot.state, theme.PALETTE['text_dim']))
 
 
 class MonitorWindow(QMainWindow):

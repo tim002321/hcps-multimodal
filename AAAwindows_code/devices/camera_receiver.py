@@ -221,15 +221,22 @@ class CameraWriter(threading.Thread):
                     except Exception as exc:          # noqa: BLE001
                         self.stats['errors'] += 1
                         print('[摄像头] 写视频失败：{}'.format(exc), flush=True)
-            # jpeg 留空串：老库这一列是 NOT NULL，空 BLOB 能过；新库只有索引
-            rows.append((stamp, camera, index, width, height, b'', rel))
+            # jpeg 留空串：老库这一列是 NOT NULL，空 BLOB 能过；新库只有索引。
+            # 不存图（save_frames=False）时**整行都不写**：图都不落盘了，逐帧索引
+            # 没有任何用处，只会让会话库白白多出几十万行（30fps×100 分钟≈18 万行）。
+            # 回放看的是 mp4，不依赖这张表；需要逐帧时把 save_frames 打开即可。
+            if self.save_frames:
+                rows.append((stamp, camera, index, width, height, b'', rel))
 
         try:
-            conn.executemany(
-                'INSERT INTO camera_frames (time, camera, frame_index, width, height, jpeg, file)'
-                ' VALUES (?,?,?,?,?,?,?)', rows)
-            conn.commit()
-            self.stats['written'] += len(rows)
+            if rows:
+                conn.executemany(
+                    'INSERT INTO camera_frames (time, camera, frame_index, width, height, jpeg, file)'
+                    ' VALUES (?,?,?,?,?,?,?)', rows)
+                conn.commit()
+            # written 一直表示"采到的帧数"（不存图时没有索引行，但它仍要反映采集量，
+            # 「有没有采到数据」的判断和会话汇总都看这个值）
+            self.stats['written'] += len(pending)
         except Exception as exc:                      # noqa: BLE001 - 写库失败不拖垮采集
             self.stats['errors'] += 1
             print('[摄像头] 写索引失败：{}'.format(exc), flush=True)
@@ -395,9 +402,11 @@ class CameraCapture(threading.Thread):
         cap.set(cv2.CAP_PROP_FPS, self.fps)
         for _ in range(max(0, self.warmup)):
             cap.read()
-        print('[摄像头] 已打开 index={} {}x{} 目标 {}fps，耗时 {:.1f}s，图片存 {}'.format(
+        where = ('图片存 {}'.format(self.writer.frames_dir) if self.writer.save_frames
+                 else '只存视频（不落逐帧图片）')
+        print('[摄像头] 已打开 index={} {}x{} 目标 {}fps，耗时 {:.1f}s，{}'.format(
             self.index, self.width, self.height, self.fps,
-            time.monotonic() - t_open, self.writer.frames_dir), flush=True)
+            time.monotonic() - t_open, where), flush=True)
 
         interval = 1.0 / self.fps if self.fps > 0 else 0.0
         next_due = time.monotonic()
