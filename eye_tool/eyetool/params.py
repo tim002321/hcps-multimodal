@@ -139,7 +139,7 @@ def recommend_mode(modes, min_fps: float = 15.0):
     return max(usable, key=lambda m: int(m['width']) * int(m['height']))
 
 
-def pick_display_modes(modes, min_fps: float = 15.0, limit: int = 4):
+def pick_display_modes(modes, min_fps: float = 0.0, limit: int = 4):
     """探测结果 → 下拉里真正要显示的几档（最多 limit 项）。
 
     规则：设备能跑的最高档 + 标准档（4K/1440p/1080p/720p）里它支持的。

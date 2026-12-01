@@ -269,7 +269,7 @@ def best_size_for(device: str, want: tuple, modes=None) -> tuple:
 
 
 def pick_display_modes(modes: List[Dict[str, object]], keep=None,
-                       min_fps: float = 15.0, limit: int = 4) -> List[Dict[str, object]]:
+                       min_fps: float = 0.0, limit: int = 4) -> List[Dict[str, object]]:
     """探测结果 → 下拉里真正要显示的几档。
 
     与 eye_tool 那版不同：这里**必须保留当前档**（keep）。采集页默认 640×480

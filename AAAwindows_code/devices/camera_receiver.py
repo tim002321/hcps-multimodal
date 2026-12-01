@@ -401,6 +401,105 @@ class CameraWriter(threading.Thread):
             self.join(timeout)
 
 
+class FfmpegJpegSource:
+    """ffmpeg 管道 → MJPEG 字节流 → 切出 JPEG 帧。
+
+    为什么不用 OpenCV 直接读：DShow 后端会被**驱动声明的能力**卡住。
+    实测那台 "1080P USB Camera"：驱动声明 1080p 只有 5fps、720p 10fps，
+    `cv2.VideoCapture` 就真的只给 5 / 9.9 fps；而 ffmpeg 直接按 30 请求，
+    实收 29.8 / 30.1 fps。同一台设备、同一台机器，差 6 倍。
+
+    输出选 MJPEG 而不是 rawvideo：下游（CameraWriter、预览、推理）本来就要
+    JPEG，直接拿字节流可以省掉采集线程里每帧一次 imencode（1080p 约 5~8ms）。
+    设备不支持 MJPG 时由 ffmpeg 转码（-c:v mjpeg），对上层没有区别。
+    """
+
+    def __init__(self, device: str, width: int, height: int, fps: float,
+                 quality: int = 80, ffmpeg: str = ''):
+        import subprocess
+        if not device:
+            raise RuntimeError('没有设备名（ffmpeg 需要按名字打开摄像头）')
+        if not ffmpeg:
+            from devices.camera_devices import find_ffmpeg
+            ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError('找不到 ffmpeg')
+        self.device = device
+        # JPEG 质量 80 → mjpeg 的 -q:v 8（2~31，越小越好）
+        q = max(2, min(31, int(round(31 - float(quality) * 0.29))))
+        cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error',
+               '-f', 'dshow',
+               '-video_size', '{}x{}'.format(int(width), int(height)),
+               '-framerate', str(max(1, int(round(float(fps))))),
+               '-i', 'video={}'.format(device),
+               '-c:v', 'mjpeg', '-q:v', str(q),
+               '-f', 'mjpeg', '-']
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, bufsize=0)
+        self._buf = bytearray()
+        self._closed = False
+        self._frames = 0
+        self._started = time.monotonic()
+
+    # ------------------------------------------------------------------
+    def read(self, timeout: float = 5.0) -> Optional[bytes]:
+        """返回一帧 JPEG 字节；超时或进程退出返回 None。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            start = self._buf.find(b'\xff\xd8')
+            if start >= 0:
+                end = self._buf.find(b'\xff\xd9', start + 2)
+                if end >= 0:
+                    jpeg = bytes(self._buf[start:end + 2])
+                    del self._buf[:end + 2]
+                    self._frames += 1
+                    return jpeg
+            if self.proc.poll() is not None and not self._buf:
+                return None
+            chunk = self.proc.stdout.read(1 << 16)
+            if not chunk:
+                return None
+            self._buf += chunk
+            if len(self._buf) > (16 << 20):        # 连续拿不到帧头就别再涨了
+                self._buf.clear()
+        return None
+
+    def read_error(self) -> str:
+        """ffmpeg 的 stderr 尾巴（打不开设备时用）。"""
+        try:
+            if self.proc.stderr is None:
+                return ''
+            import os as _os
+            try:
+                _os.set_blocking(self.proc.stderr.fileno(), False)
+            except Exception:                             # noqa: BLE001
+                pass
+            text = self.proc.stderr.read() or b''
+            return text.decode('utf-8', 'replace').strip()[-300:]
+        except Exception:                                 # noqa: BLE001
+            return ''
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:                         # noqa: BLE001
+                    self.proc.kill()
+        except Exception:                                 # noqa: BLE001
+            pass
+        for stream in (self.proc.stdout, self.proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:                             # noqa: BLE001
+                pass
+
+
 class CameraCapture(threading.Thread):
     """按目标帧率读 USB 摄像头：超出的帧丢弃，处理过的帧交给写盘线程 + 界面。"""
 
@@ -416,6 +515,10 @@ class CameraCapture(threading.Thread):
         self.fps = float(config.get('fps', DEFAULT_FPS))
         self.quality = int(config.get('quality', DEFAULT_QUALITY))
         self.camera = str(config.get('camera', 'usb0'))
+        # 采集通道：'auto'（ffmpeg 优先，失败回落 OpenCV）/ 'ffmpeg' / 'opencv'
+        self.pipe = str(config.get('pipe', 'auto') or 'auto').lower()
+        self.name = str(config.get('name', '') or '')
+        self.ffmpeg = str(config.get('ffmpeg', '') or '')
         # 预热帧数：DSHOW 刚打开时前几帧常是黑的。原来写 3 帧，但 4K 摄像头
         # 每次 read 在启动阶段要阻塞 ~2 秒（实测首帧 6 秒），3 帧就白等 4 秒。
         # 1 帧足够躲过全黑帧，剩下的等画面自己稳定。
@@ -471,38 +574,108 @@ class CameraCapture(threading.Thread):
             cap = cv2.VideoCapture(self.index, cv2.CAP_ANY)
         return cap
 
+    def _open_ffmpeg(self):
+        """用 ffmpeg 开流（要设备名，不认 index）。"""
+        name = self.name
+        if not name:
+            try:
+                from devices.camera_devices import list_cameras
+                items = list_cameras()
+                name = next((str(i.get('name') or '') for i in items
+                             if int(i.get('index', -1)) == self.index), '')
+            except Exception as exc:                      # noqa: BLE001
+                raise RuntimeError('查设备名失败：{}'.format(exc))
+        if not name:
+            raise RuntimeError('index={} 找不到对应设备名'.format(self.index))
+        self.name = name
+        return FfmpegJpegSource(name, self.width, self.height, self.fps,
+                                self.quality, self.ffmpeg)
+
+    def _size_of(self, jpeg):
+        """从 JPEG 里取一次尺寸（之后不再解码）。"""
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return (0, 0)
+        return (int(img.shape[1]), int(img.shape[0]))
+
     def run(self) -> None:
         import cv2
 
-        # 4K 那台（4K AutoFocus Webcam）在 DSHOW 下的首帧要 6 秒左右，
-        # 期间界面看起来"什么都没发生"。这里把开始/完成两行都打出来，
-        # 并且界面按 connected 标志显示"正在打开"。warmup 从 3 降到 1：
-        # 每次 read 在首帧阶段都是阻塞的，多读 2 帧只会多等 4 秒。
         t_open = time.monotonic()
-        print('[摄像头] 正在打开 index={}（4K/USB 摄像头首帧常要 3~8 秒）…'.format(
-            self.index), flush=True)
-        cap = self._open_capture()
-        if cap is None or not cap.isOpened():
-            self.error = '打不开摄像头 index={}'.format(self.index)
-            print('[摄像头] ' + self.error, flush=True)
-            return
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        cap.set(cv2.CAP_PROP_FPS, self.fps)
-        for _ in range(max(0, self.warmup)):
-            cap.read()
+        print('[摄像头] 正在打开 index={}（首帧常要 1~8 秒）…'.format(self.index), flush=True)
+        source = None
+        cap = None
+        first_jpeg = b''
+        size = (0, 0)
+
+        # ① 先试 ffmpeg：它能绕开"驱动声明的低帧率"。实测某 USB 摄像头
+        #    OpenCV/DSHOW 只给 5fps，ffmpeg 同样参数能跑 29.8fps。
+        if self.pipe in ('auto', 'ffmpeg'):
+            try:
+                source = self._open_ffmpeg()
+                first_jpeg = source.read(8.0) or b''
+                if not first_jpeg:
+                    raise RuntimeError('8 秒内没有帧；' + (source.read_error() or ''))
+                size = self._size_of(first_jpeg)
+                print('[摄像头] ffmpeg 通道就绪：{}（{}x{}）'.format(
+                    self.name, size[0], size[1]), flush=True)
+            except Exception as exc:                      # noqa: BLE001
+                if source is not None:
+                    source.close()
+                    source = None
+                if self.pipe == 'ffmpeg':
+                    self.error = 'ffmpeg 采集失败：{}'.format(exc)
+                    print('[摄像头] ' + self.error, flush=True)
+                    return
+                print('[摄像头] ffmpeg 打不开（{}），改用 OpenCV'.format(exc), flush=True)
+
+        # ② OpenCV 兜底（老路径，行为不变）
+        if source is None:
+            cap = self._open_capture()
+            if cap is None or not cap.isOpened():
+                self.error = '打不开摄像头 index={}'.format(self.index)
+                print('[摄像头] ' + self.error, flush=True)
+                return
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            cap.set(cv2.CAP_PROP_FPS, self.fps)
+            for _ in range(max(0, self.warmup)):
+                cap.read()
+
         where = ('图片存 {}'.format(self.writer.frames_dir) if self.writer.save_frames
                  else '只存视频（不落逐帧图片）')
-        print('[摄像头] 已打开 index={} {}x{} 目标 {}fps，耗时 {:.1f}s，{}'.format(
-            self.index, self.width, self.height, self.fps,
+        print('[摄像头] 已打开 index={} {}x{} 目标 {}fps，通道 {}，耗时 {:.1f}s，{}'.format(
+            self.index, size[0] or self.width, size[1] or self.height, self.fps,
+            'ffmpeg' if source is not None else 'opencv',
             time.monotonic() - t_open, where), flush=True)
 
         interval = 1.0 / self.fps if self.fps > 0 else 0.0
         next_due = time.monotonic()
+        pending = first_jpeg or None
         try:
             while not self._stop_event.is_set():
-                ok, frame = cap.read()
-                if not ok or frame is None:
+                if pending is not None:
+                    jpeg = pending
+                    pending = None
+                elif source is not None:
+                    jpeg = source.read(2.0) or b''
+                else:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        jpeg = b''
+                    else:
+                        # 有些驱动不认 CAP_PROP_FRAME_WIDTH/HEIGHT，按配置再缩一次
+                        if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                            frame = cv2.resize(frame, (self.width, self.height),
+                                               interpolation=cv2.INTER_AREA)
+                        size = (int(frame.shape[1]), int(frame.shape[0]))
+                        ok2, buffer = cv2.imencode(
+                            '.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
+                        jpeg = bytes(buffer) if ok2 else b''
+
+                if not jpeg:
                     self.failures += 1
                     if self.failures >= 30:
                         self.error = '连续 30 次读不到帧'
@@ -510,30 +683,20 @@ class CameraCapture(threading.Thread):
                     time.sleep(0.05)
                     continue
                 self.failures = 0
-                captured_at = now_str()           # 采集时刻（编码之前），与 BLE 的到达时刻同一块系统时钟
-                # 有些 USB 摄像头/驱动不认 CAP_PROP_FRAME_WIDTH/HEIGHT（实测 1080p 驱动忽略 640×480），
-                # 这里按配置尺寸再缩一次，保证入库分辨率与体积可控。
-                if (frame.shape[1] != self.width or frame.shape[0] != self.height):
-                    frame = cv2.resize(frame, (self.width, self.height),
-                                       interpolation=cv2.INTER_AREA)
+                if size == (0, 0):
+                    size = self._size_of(jpeg)
+                captured_at = now_str()      # 采集时刻，与 BLE 到达时刻同一块系统时钟
                 now = time.monotonic()
-                if now < next_due:                    # 摄像头比目标帧率快 -> 丢帧
+                if now < next_due:           # 摄像头比目标帧率快 -> 丢帧
                     self.dropped += 1
                     continue
-                # 固定节拍：按上次的预定时刻推进，而不是"从现在起再等 33ms"，
-                # 否则编码+入队耗时会被算进周期里（实测 60fps 源只能出 20fps）。
                 next_due += interval
                 if now - next_due > interval:         # 卡顿太久，重新对齐，避免疯狂补帧
                     next_due = now + interval
-                ok, buffer = cv2.imencode('.jpg', frame,
-                                          [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
-                if not ok:
-                    continue
-                jpeg = bytes(buffer)
                 self.frame_index += 1
                 if not self.connected:
                     self.connected = True
-                    self.resolution = (int(frame.shape[1]), int(frame.shape[0]))
+                    self.resolution = size
                 stamp = captured_at
                 with self._lock:
                     self._latest = (jpeg, self.frame_index, stamp)
@@ -546,15 +709,17 @@ class CameraCapture(threading.Thread):
                         if span > 0:
                             self.actual_fps = (len(self._frame_times) - 1) / span
                 self.writer.submit((stamp, self.camera, self.frame_index,
-                                    int(frame.shape[1]), int(frame.shape[0]), jpeg))
+                                    size[0], size[1], jpeg))
         finally:
-            try:
-                cap.release()
-            except Exception:                             # noqa: BLE001
-                pass
+            if source is not None:
+                source.close()
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:                         # noqa: BLE001
+                    pass
             print('[摄像头] 采集结束，共 {} 帧（丢 {}）'.format(self.frame_index, self.dropped),
                   flush=True)
-
 
 class CameraService:
     """采集 + 落盘的生命周期封装（界面只跟这个对象打交道）。"""

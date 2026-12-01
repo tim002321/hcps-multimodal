@@ -1631,7 +1631,10 @@ class CameraPage(BasePage):
         for mode in display:
             w, h = int(mode['width']), int(mode['height'])
             fps = float(mode.get('fps') or 0)
-            text = '{}×{}'.format(w, h) + (' @{:.0f}'.format(fps) if fps else '')
+            # 只显示分辨率，不带 @fps：那个 fps 是驱动 -list_options 声明的，
+            # 实测不准（某 USB 摄像头声明 720p@15，ffmpeg 实际跑 29.6）。
+            # 采集通道换成 ffmpeg 后，真实帧率在日志和状态行里看。
+            text = '{}×{}'.format(w, h)
             if (w, h) == (int(display[0]['width']), int(display[0]['height'])) and len(display) > 1:
                 text += '（最高）'
             self.size_combo.addItem(text, (w, h))
@@ -1644,8 +1647,11 @@ class CameraPage(BasePage):
                                           * int(display[i]['height']) - target))
         self.size_combo.setCurrentIndex(index)
         self.size_combo.blockSignals(False)
-        self.size_combo.setToolTip('这台摄像头支持 %d 档，下拉只列常用的：\n%s' % (
-            len(modes), ' / '.join('{}×{}'.format(m['width'], m['height']) for m in modes)))
+        self.size_combo.setToolTip(
+            '这台摄像头支持 %d 档，下拉只列常用的：\n%s\n\n'
+            '注：档位来自驱动的能力声明，实际帧率以采集日志为准\n'
+            '（驱动常把帧率报低，采集走 ffmpeg 时能跑满）。' % (
+                len(modes), ' / '.join('{}×{}'.format(m['width'], m['height']) for m in modes)))
 
     def _on_device_changed(self, row: int, quiet: bool = False) -> None:
         index = self._selected_index()
@@ -2532,7 +2538,19 @@ class MonitorWindow(QMainWindow):
             width, height = best_size_for(str(name), (width, height))
         except Exception:                             # noqa: BLE001
             pass
+        # 采集走 ffmpeg 优先（auto）：它能绕开"驱动声明的低帧率"，
+        # OpenCV 只做兜底。见 devices/camera_receiver.FfmpegJpegSource 的注释。
+        if not name:
+            try:
+                from devices.camera_devices import list_cameras
+                items = list_cameras()
+                name = next((str(i.get('name') or '') for i in items
+                             if int(i.get('index', -1)) == int(index)), '')
+            except Exception:                         # noqa: BLE001
+                name = ''
         return {'index': int(index),
+                'name': str(name),
+                'pipe': 'auto',
                 'width': int(width),
                 'height': int(height),
                 'fps': float(getattr(self.cfg, 'camera_fps', 30.0)),
