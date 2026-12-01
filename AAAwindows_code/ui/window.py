@@ -1033,6 +1033,12 @@ class PlaybackPage(BasePage):
         self._active_source = ''
         self._scalar_hist = {'b_temp': deque(maxlen=900), 'battery': deque(maxlen=900)}
 
+        # 视频回放：mp4 不能像逐帧 JPEG 那样"按帧号直接读文件"，
+        # 得跟着播放进度定时取帧。40ms（25fps）够看出动作，开销也不大。
+        self._video_timer = QTimer(self)
+        self._video_timer.timeout.connect(self._show_video_frame)
+        self._video_timer.start(40)
+
     # ------------------------------------------------------------------
     def on_show(self) -> None:
         sel = getattr(self.window_ref, 'review_selection', None)
@@ -1049,6 +1055,7 @@ class PlaybackPage(BasePage):
             self.play_info.setText('还没有选定片段：请先在第 2 步选文件和时间区间')
             return
         self._build_charts(sel.get('include'))
+        self._video_wall = None            # 重新播放：视频时钟也归零
         try:
             count = self.window_ref.start_replay(
                 sel['path'], self.speed_spin.value(),
@@ -1261,6 +1268,45 @@ class PlaybackPage(BasePage):
         # 单位由标题右侧的 unit_label 显示，这里只放数字，否则会变成 "98.0% %"
         panel.set_value('{:.1f}'.format(series[-1]))
 
+    def _paint_camera(self, image) -> None:
+        """把一张 BGR 图贴到预览控件上（实时预览和回放共用）。"""
+        rgb = np.ascontiguousarray(image[:, :, ::-1])
+        height, width, _ = rgb.shape
+        qimage = QImage(rgb.data, width, height, 3 * width, QImage.Format_RGB888).copy()
+        self.preview_camera.setPixmap(QPixmap.fromImage(qimage).scaled(
+            max(64, self.preview_camera.width() - 4),
+            max(64, self.preview_camera.height() - 4),
+            Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _show_video_frame(self) -> None:
+        """回放页的定时器：按当前播放时间从 mp4 取一帧。
+
+        新库不存逐帧 JPEG，画面只能从视频出。时间基准用回放线程当前的包时间戳
+        （packets[position][0]），这样心电曲线和视频是同一条时间轴。
+        """
+        window = self.window_ref
+        player = getattr(window, 'replay', None)
+        track = getattr(window, 'video_track', None)
+        if track is None or not getattr(track, 'ok', False):
+            return
+        packets = getattr(player, 'packets', None) if player is not None else None
+        if packets:
+            # 有心电/手环包：用包的时间戳，视频和曲线同一条时间轴
+            pos = min(max(0, int(player.position)), len(packets) - 1)
+            stamp = float(packets[pos][0])
+        else:
+            # 库里只有视频（没接传感器）：用视频自己的时钟放一遍
+            if getattr(self, '_video_wall', None) is None:
+                self._video_wall = time.monotonic()
+            speed = float(getattr(player, 'speed', 1.0) or 1.0) if player is not None else 1.0
+            elapsed = (time.monotonic() - self._video_wall) * speed
+            if elapsed > track.duration():
+                return
+            stamp = track.start + elapsed
+        frame = track.frame_at(stamp)
+        if frame is not None:
+            self._paint_camera(frame)
+
     def _update_camera_preview(self, snapshot: Dict[str, Any]) -> None:
         import cv2
         frame = snapshot.get('camera_frame')
@@ -1278,13 +1324,7 @@ class PlaybackPage(BasePage):
             return
         self._camera_index = index
         self._camera_at = now
-        rgb = np.ascontiguousarray(image[:, :, ::-1])
-        height, width, _ = rgb.shape
-        qimage = QImage(rgb.data, width, height, 3 * width, QImage.Format_RGB888).copy()
-        self.preview_camera.setPixmap(QPixmap.fromImage(qimage).scaled(
-            max(64, self.preview_camera.width() - 4),
-            max(64, self.preview_camera.height() - 4),
-            Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self._paint_camera(image)
 
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
         player = self.window_ref.replay
@@ -2020,6 +2060,8 @@ class MonitorWindow(QMainWindow):
         self.session_info = session_info or {}
         self.writer = writer
         self.replay: Optional[ReplayPlayer] = None
+        # 回放时的视频轨（mp4）；老库没有视频则为 None，走 camera_frames
+        self.video_track = None
         self.camera_service: Optional[CameraService] = None
         self.camera_factory = None                    # 测试/自检可注入假摄像头
         self.camera_config: Dict[str, Any] = {}
@@ -2434,6 +2476,17 @@ class MonitorWindow(QMainWindow):
         packets = load_packets(path, include=include, time_range=time_range)
         self.replay = ReplayPlayer(packets, self.buffers, speed=speed)
         self.replay.start()
+        # 回放画面：新库不存逐帧 JPEG，只能放 mp4；老库仍有 camera_frames 走原路。
+        # 这里挂着轨，由回放页的定时器按当前播放时间取帧。
+        self.video_track = None
+        try:
+            from ui.replay import VideoTrack, find_session_video
+            info = find_session_video(path)
+            if info:
+                self.video_track = VideoTrack(info['path'], info['start'], info['fps'])
+                print('[回放] 视频 {}'.format(info['path']), flush=True)
+        except Exception as exc:                          # noqa: BLE001
+            print('[回放] 视频不可用：{}'.format(exc), flush=True)
         page = getattr(self, 'status_page', None)
         if page is not None and hasattr(page, 'sync_session'):
             page.sync_session(path)
@@ -2446,6 +2499,10 @@ class MonitorWindow(QMainWindow):
         if self.replay is not None:
             self.replay.stop()
             self.replay = None
+        track = getattr(self, 'video_track', None)
+        if track is not None:
+            track.close()
+            self.video_track = None
 
     # ------------------------------------------------------------- 摄像头
     def default_camera_config(self) -> Dict[str, Any]:

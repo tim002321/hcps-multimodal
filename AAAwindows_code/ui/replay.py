@@ -255,6 +255,99 @@ def _abs_frame_path(db_path: str, rel: Optional[str]) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(db_path)), *rel.split('/'))
 
 
+def find_session_video(db_path: str) -> Optional[Dict[str, Any]]:
+    """找这个会话录的 mp4。
+
+    2026-12 起默认不再逐帧存 JPEG，库里也就没有 camera_frames，回放画面只能
+    从 mp4 出。返回 {'path': 绝对路径, 'start': 起录时间(epoch), 'fps': 目标帧率}；
+    老库（只有逐帧索引）或没开录像时返回 None。
+    """
+    if not os.path.exists(db_path):
+        return None
+    conn = sqlite3.connect('file:{}?mode=ro'.format(db_path), uri=True)
+    try:
+        if 'camera_sessions' not in _tables(conn):
+            return None
+        row = conn.execute(
+            "SELECT started_at, target_fps, video FROM camera_sessions"
+            " WHERE video IS NOT NULL AND video != '' ORDER BY id DESC LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row:
+        return None
+    started_at, fps, rel = row
+    path = _abs_frame_path(db_path, rel)
+    if not path or not os.path.exists(path):
+        return None
+    return {'path': path, 'start': _to_epoch(started_at or ''),
+            'fps': float(fps or 30.0)}
+
+
+class VideoTrack:
+    """mp4 → 按时间取一帧，供回放页当画面用。
+
+    回放是"按时间轴跳着要帧"（拖进度、改倍速），所以不能顺序读；
+    但每次 seek 到关键帧再解码要 5~20 ms，30fps 下太贵。折中：
+    目标帧和当前帧离得近就连续读，离得远才 seek。
+    """
+
+    def __init__(self, path: str, start_epoch: float, fps: float = 30.0):
+        import cv2
+        self.path = path
+        self.start = float(start_epoch or 0.0)
+        self.fps = max(1.0, float(fps or 30.0))
+        self.cap = cv2.VideoCapture(path)
+        self._pos_frame = -1          # 当前解码位置（帧号）
+        self.error = '' if self.cap.isOpened() else '打不开视频：{}'.format(path)
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.cap is not None and self.cap.isOpened())
+
+    def duration(self) -> float:
+        if not self.ok:
+            return 0.0
+        frames = self.cap.get(__import__('cv2').CAP_PROP_FRAME_COUNT) or 0
+        return max(0.0, frames / self.fps)
+
+    def frame_at(self, t_epoch: float):
+        """取 t_epoch 时刻对应的一帧（BGR）。失败返回 None（画面保持上一帧）。"""
+        import cv2
+        if not self.ok:
+            return None
+        offset = max(0.0, float(t_epoch) - self.start)
+        target = int(offset * self.fps)
+        total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total and target >= total:
+            target = total - 1
+        if target < 0:
+            return None
+        gap = target - self._pos_frame
+        frame = None
+        if 0 < gap <= 5:                       # 顺路：连读几帧
+            for _ in range(gap):
+                ok, frame = self.cap.read()
+                if not ok:
+                    self._pos_frame = -1
+                    return None
+                self._pos_frame += 1
+            return frame
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+        ok, frame = self.cap.read()
+        self._pos_frame = target if ok else -1
+        return frame if ok else None
+
+    def close(self) -> None:
+        try:
+            if self.cap is not None:
+                self.cap.release()
+        except Exception:                                 # noqa: BLE001
+            pass
+        self.cap = None
+
+
 def load_camera_rows(db_path: str) -> List[tuple]:
     """读一个库里的摄像头帧索引 [(time, frame_index, jpeg, 绝对路径)]。
 
