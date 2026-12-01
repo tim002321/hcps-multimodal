@@ -1343,13 +1343,25 @@ class CameraPage(BasePage):
     subtitle = ''
 
     def build(self) -> None:
-        # 顶部只留状态胶囊。原来这里排了「已入库帧 / 库大小 / 疲劳状态 / 哈欠次数」
-        # 四块——帧数和库大小对现场没用，疲劳状态是识别结论、且和下面的读数重复，
-        # 全去掉，采集概况只保留一颗状态灯。
+        # 顶部一行：识别读数（哈欠 + 眼动六项）+ 状态胶囊。
+        # 这些原来排在页面底部，把上面整排空着；挪上来后一进页面就能看到数。
+        self._eye_cache: Dict[str, tuple] = {}      # 最近一次有效值（防读数闪）
         tiles = QHBoxLayout()
         tiles.setSpacing(8)
+        self.tile_yawn = StatTile('哈欠次数', '次', '0', theme.PALETTE['red'])
+        self.tile_yawn_prob = StatTile('张口概率', '', '—', theme.PALETTE['text_dim'])
+        self.tile_yawn_prob.setToolTip(
+            '只识别画面中间那一个人：脸中心落在中间 50% 宽度内才计入，\n'
+            '旁边的人（同事、路过的人）不会被当成被试。\n'
+            '宽度可在 config.ini 的 [vision] center_band 调整。')
+        self.tile_pupil = StatTile('瞳孔直径', 'mm', '—', theme.PALETTE['blue'])
+        self.tile_bpm = StatTile('眨眼频率', '次/分', '—', theme.PALETTE['blue'])
+        self.tile_blinks = StatTile('眨眼次数', '次', '0', theme.PALETTE['red'])
+        self.tile_open = StatTile('眼睑开合', '', '—', theme.PALETTE['blue'])
+        for tile in (self.tile_yawn, self.tile_yawn_prob, self.tile_pupil,
+                     self.tile_bpm, self.tile_blinks, self.tile_open):
+            tiles.addWidget(tile, 1)
         self.status_pill = pill('未开始', theme.PALETTE['text_dim'], '#F0F0F0', '#B0B0B0')
-        tiles.addStretch(1)
         tiles.addWidget(self.status_pill, 0)
         self.content.addLayout(tiles)
 
@@ -1471,28 +1483,7 @@ class CameraPage(BasePage):
         body.addWidget(settings, 1)
         self.content.addLayout(body, 1)
 
-        # ---- 识别读数条 ----
-        # 原来的做法是把哈欠/眼动塞进右侧设置卡，300px 宽里挤了 4 列小字和一串
-        # 路径，看着乱。改成预览下方的一条指标带：与页面顶部那排 StatTile 同一套
-        # 组件、同样间距，视觉上是一整条数据栏。
-        self._eye_cache: Dict[str, tuple] = {}      # 最近一次有效值（防读数闪）
-        reading = QHBoxLayout()
-        reading.setSpacing(8)
-        self.tile_yawn = StatTile('哈欠次数', '次', '0', theme.PALETTE['red'])
-        self.tile_yawn_prob = StatTile('张口概率', '', '—', theme.PALETTE['text_dim'])
-        self.tile_yawn_prob.setToolTip(
-            '只识别画面中间那一个人：脸中心落在中间 50% 宽度内才计入，\n'
-            '旁边的人（同事、路过的人）不会被当成被试。\n'
-            '宽度可在 config.ini 的 [vision] center_band 调整。')
-        self.tile_pupil = StatTile('瞳孔直径', 'mm', '—', theme.PALETTE['blue'])
-        self.tile_bpm = StatTile('眨眼频率', '次/分', '—', theme.PALETTE['blue'])
-        self.tile_blinks = StatTile('眨眼次数', '次', '0', theme.PALETTE['red'])
-        self.tile_open = StatTile('眼睑开合', '', '—', theme.PALETTE['blue'])
-        for tile in (self.tile_yawn, self.tile_yawn_prob, self.tile_pupil,
-                     self.tile_bpm, self.tile_blinks, self.tile_open):
-            reading.addWidget(tile, 1)
-        self.content.addLayout(reading)
-
+        # 读数已在页面顶部那排（见 build 开头），这里只留一行运行状态
         self.eye_hint = mono('开始采集后自动运行')
         self.eye_hint.setWordWrap(False)
         self.content.addWidget(self.eye_hint)
