@@ -48,8 +48,11 @@ hiddenimports = [
 for name in collect_submodules('winrt'):
     hiddenimports.append(name)
 
-# ultralytics / onnxruntime 的模型加载器是动态 import，整包收进来更稳
-for module in ('ultralytics', 'onnxruntime', 'torchvision'):
+# ultralytics / onnxruntime 的模型加载器是动态 import，整包收进来更稳。
+# mediapipe 也要收：眼动分析（devices/eye_worker.py）靠它的 FaceMesh 取虹膜点，
+# 它自带 tflite 图和一堆原生库，静态分析看不到，必须 collect_all，
+# 否则打包后运行时报 "The file ... face_landmark.tflite does not exist"。
+for module in ('ultralytics', 'onnxruntime', 'torchvision', 'mediapipe'):
     try:
         c_datas, c_binaries, c_hidden = collect_all(module)
         datas += c_datas
@@ -57,6 +60,16 @@ for module in ('ultralytics', 'onnxruntime', 'torchvision'):
         hiddenimports += c_hidden
     except Exception as exc:                                  # noqa: BLE001
         print('[spec] collect_all({}) 失败：{}'.format(module, exc))
+
+# eye_tool 的眼动管线：与 AAAwindows_code 同级，不在 site-packages 里，
+# 靠 pathex 让分析器找得到；源码随包打进去（约 120 KB，模型另算）
+_eye_tool = os.path.join(ROOT, 'eye_tool')
+if os.path.isdir(os.path.join(_eye_tool, 'eyetool')):
+    datas.append((os.path.join(_eye_tool, 'eyetool'), 'eyetool'))
+    for name in collect_submodules('eyetool'):
+        hiddenimports.append(name)
+else:
+    print('[spec] 没找到 eye_tool/eyetool，眼动分析在 exe 里不可用')
 
 excludes = [
     'tkinter', 'test',
@@ -76,7 +89,7 @@ excludes = [
 
 a = Analysis(
     [os.path.join(HERE, 'run_monitor.py')],
-    pathex=[HERE],
+    pathex=[HERE, os.path.join(ROOT, 'eye_tool')],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

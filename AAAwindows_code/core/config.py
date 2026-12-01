@@ -87,14 +87,20 @@ class Config:
     data_dir: str = DATA_DIR
 
     # ---- 摄像头 ----
-    # 帧率直接决定库里 JPEG 的体积：30→15fps 体积约减半，而哈欠检测只有 6~7Hz
+    # 帧率 30（2026-12 起）：不设人为上限，采集端能跑多少配多少。
+    # 眼动眨眼需要细一点的采样；只存 mp4 时体积约为 15fps 的 1.6~2 倍。
+    # 分辨率 1280×720：眼动分析靠虹膜估瞳孔直径，640×480 下眼宽仅 21px 测不出，
+    # 720p 眼宽约 40px、瞳孔 5.88mm 可测。不跑眼动可以改回 640×480 省空间。
     camera_index: int = 0
-    camera_width: int = 640
-    camera_height: int = 480
-    camera_fps: float = 15.0
+    camera_width: int = 1280
+    camera_height: int = 720
+    camera_fps: float = 30.0
     camera_quality: int = 80
-    # 图片与录像落盘开关（库里只留索引）：关掉图片就只剩 mp4，关掉录像就只剩逐帧图片
-    camera_save_frames: bool = True
+    # 图片与录像落盘开关（库里只留索引）
+    # 2026-12 起默认只存 mp4：720p 逐帧 JPEG 一场 100 分钟约 5~6 GB，
+    # 而 mp4 同画质约 1/8；回放、哈欠、眼动都走 mp4/实时帧，不依赖逐帧图片。
+    # 需要逐帧图片做视觉标注时把 config.ini 的 save_frames 改回 true。
+    camera_save_frames: bool = False
     camera_save_video: bool = True
 
     # ---- 界面 ----
@@ -167,11 +173,11 @@ class Config:
             flush_interval=cp.getfloat('storage', 'flush_interval', fallback=0.5),
 
             camera_index=cp.getint('camera', 'index', fallback=0),
-            camera_width=cp.getint('camera', 'width', fallback=640),
-            camera_height=cp.getint('camera', 'height', fallback=480),
-            camera_fps=cp.getfloat('camera', 'fps', fallback=15.0),
+            camera_width=cp.getint('camera', 'width', fallback=1280),
+            camera_height=cp.getint('camera', 'height', fallback=720),
+            camera_fps=cp.getfloat('camera', 'fps', fallback=30.0),
             camera_quality=cp.getint('camera', 'quality', fallback=80),
-            camera_save_frames=cp.getboolean('camera', 'save_frames', fallback=True),
+            camera_save_frames=cp.getboolean('camera', 'save_frames', fallback=False),
             camera_save_video=cp.getboolean('camera', 'save_video', fallback=True),
 
             ui_scale=cp.getfloat('ui', 'scale', fallback=1.0),

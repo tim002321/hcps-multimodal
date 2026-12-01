@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
 from core.config import DATA_DIR, Config
 from core.device_status import STATE_TEXT, DeviceStatus
 from devices.camera_receiver import CameraService
+from devices.eye_worker import EyeSnapshot, EyeWorker
 from ui import theme
 from ui.base import BasePage, CHART_COLORS, ChannelGridPage, ac_couple
 from ui.buffers import (ECG_ACCEL_RATE, ECG_RATE, RESP_RATE, LiveBuffers, clean_ecg_display,
@@ -1423,8 +1424,8 @@ class CameraPage(BasePage):
         _fallback = ((640, 480), (1280, 720), (1920, 1080))
         for w, h in _fallback:
             self.size_combo.addItem('{}×{}'.format(w, h), (w, h))
-        want = (int(getattr(cam_cfg, 'camera_width', 640) or 640),
-                int(getattr(cam_cfg, 'camera_height', 480) or 480))
+        want = (int(getattr(cam_cfg, 'camera_width', 1280) or 1280),
+                int(getattr(cam_cfg, 'camera_height', 720) or 720))
         index = next((i for i, size in enumerate(_fallback) if size == want), 0)
         self.size_combo.setCurrentIndex(index)
         self.size_combo.currentIndexChanged.connect(lambda _i: self._schedule_restart())
@@ -1435,7 +1436,7 @@ class CameraPage(BasePage):
         self.fps_spin = QDoubleSpinBox()
         self.fps_spin.setRange(1.0, 60.0)
         # 默认 15fps：哈欠检测只有 6~7Hz，帧率主要影响库里 JPEG 的体积
-        self.fps_spin.setValue(float(getattr(cam_cfg, 'camera_fps', 15.0) or 15.0))
+        self.fps_spin.setValue(float(getattr(cam_cfg, 'camera_fps', 30.0) or 30.0))
         self.fps_spin.setFixedWidth(80)
         row3.addWidget(self.fps_spin)
         row3.addWidget(label('fps', 'Dim'))
@@ -1478,6 +1479,41 @@ class CameraPage(BasePage):
         settings.add(self.yawn_hint)
         if getattr(Config.load(), 'vision_enabled', False):
             self.yawn_check.setChecked(True)      # 触发 _on_yawn_toggled，提示「开始采集后生效」
+
+        # ---- 眼动分析：瞳孔直径 / 眨眼频率 / 眼睑开合 ----
+        # 算法来自 eye_tool（SCRFD 人脸 + MediaPipe FaceMesh 虹膜锚定），
+        # 与哈欠是两条独立线程，但共用同一路摄像头帧。
+        eye_row = QHBoxLayout()
+        self.eye_check = QCheckBox('启用眼动分析（瞳孔 / 眨眼）')
+        self.eye_check.setToolTip(
+            '用同一路摄像头估瞳孔直径、眨眼频率、眼睑开合比。\n'
+            '要求分辨率 ≥1280×720：640×480 下虹膜只有几个像素，测不出瞳孔。\n'
+            '数据写入会话库 eye_data 表（时间 + JSON），可在回放/分析里用。')
+        self.eye_check.toggled.connect(self._on_eye_toggled)
+        eye_row.addWidget(self.eye_check)
+        eye_row.addStretch(1)
+        settings.add_layout(eye_row)
+
+        eye_grid = QGridLayout()
+        eye_grid.setHorizontalSpacing(10)
+        eye_grid.setVerticalSpacing(2)
+        self.eye_labels: Dict[str, QLabel] = {}
+        self._eye_cache: Dict[str, tuple] = {}      # 最近一次有效值（防读数闪）
+        for col, (key, title) in enumerate((('pupil', '瞳孔直径'),
+                                            ('bpm', '眨眼频率'),
+                                            ('blinks', '眨眼次数'),
+                                            ('open', '眼睑开合'))):
+            head = QLabel(title)
+            head.setObjectName('Dim')
+            value = mono('--')
+            eye_grid.addWidget(head, 0, col)
+            eye_grid.addWidget(value, 1, col)
+            self.eye_labels[key] = value
+        settings.add_layout(eye_grid)
+        self.eye_hint = mono('未启用')
+        self.eye_hint.setWordWrap(True)
+        settings.add(self.eye_hint)
+        self.eye_check.setChecked(True)           # 默认开启，与 start_camera 的默认一致
 
         settings.body.addStretch(1)      # 设置项靠上，库路径留在底部，不被均匀拉开
         self.db_label = mono('未开始')
@@ -1647,14 +1683,18 @@ class CameraPage(BasePage):
             backend = backend_of(self._camera_items, index)
         except Exception:                             # noqa: BLE001
             backend = 'dshow'
-        config = {
+        # 以 default_camera_config 为底（它带 save_frames / save_video /
+        # camera 标识），再用界面上选的覆盖。之前这里只手拼了 5 个键，
+        # 结果 config.ini 里 save_frames=false 被丢掉，图片照存。
+        config = dict(window.default_camera_config())
+        config.update({
             'index': index,
             'width': width,
             'height': height,
             'fps': float(self.fps_spin.value()),
             'quality': int(self.quality_spin.value()),
             'backend': backend,
-        }
+        })
         # 4K 那台首帧要 6 秒左右（实测），期间 latest_frame 一直是 None。
         # 先给一个"正在打开"，等第一帧到了再换「采集中」，否则用户以为没反应。
         self._open_at = time.monotonic()
@@ -1725,6 +1765,77 @@ class CameraPage(BasePage):
         except Exception:                             # noqa: BLE001
             pass
 
+    def _on_eye_toggled(self, checked: bool) -> None:
+        window = self.window_ref
+        window.eye_wanted = bool(checked)       # 记住用户意图，重启采集时沿用
+        if not checked:
+            window.set_eye_enabled(False)
+            self.eye_hint.setText('未启用')
+            for label in self.eye_labels.values():
+                label.setText('--')
+            return
+        if window.camera_service is None or not window.camera_service.running:
+            self.eye_hint.setText('开始采集后生效')
+            return
+        self.eye_hint.setText('模型加载中…（首次约 3~5 秒）')
+        if window.set_eye_enabled(True):
+            self.eye_hint.setText('正在初始化')
+        else:
+            self.eye_hint.setText('启动失败：请先开始采集')
+
+    def _refresh_eye(self) -> None:
+        """把眼动线程的快照刷到指标上。由预览定时器节流调用。"""
+        window = self.window_ref
+        worker = getattr(window, 'eye_worker', None)
+        # 快照由线程自己写、这里只读。window.eye_state 只是"是否启用"的占位，
+        # 读它永远拿到初始值（之前就是这么写的，界面一直显示"--"）。
+        state = worker.snapshot() if worker is not None else None
+        if state is None or not (state.running or state.loading):
+            return
+        import math
+
+        def keep(cur, key, pattern, hold=1.0):
+            """当前帧没测到时，沿用最近 1 秒内的有效值，避免读数一直闪。
+
+            瞳孔在闭眼/微动时会短暂测不到（正常现象），直接显示 "--" 会让
+            数字一秒跳好几次，看不出趋势。
+            """
+            if isinstance(cur, float) and math.isfinite(cur):
+                self._eye_cache[key] = (cur, time.time())
+                return pattern % cur
+            hit = self._eye_cache.get(key)
+            if hit and time.time() - hit[1] <= hold:
+                return pattern % hit[0]
+            return '--'
+
+        state_pupil = keep(state.pupil_mm, 'pupil', '%.2f mm')
+        state_bpm = keep(state.bpm, 'bpm', '%.1f 次/分')
+        self.eye_labels['pupil'].setText(state_pupil)
+        self.eye_labels['bpm'].setText(state_bpm)
+        self.eye_labels['blinks'].setText(str(state.blinks))
+        self.eye_labels['open'].setText(keep(state.open_ratio, 'open', '%.2f'))
+
+        if state.error:
+            self.eye_hint.setText(state.error)
+            return
+        if state.loading:
+            self.eye_hint.setText('模型加载中…')
+            return
+        if not state.face_ok:
+            self.eye_hint.setText('画面里没检测到人脸（或已离开）')
+            return
+        if not math.isfinite(state.pupil_mm):
+            # 有脸但测不到瞳孔：绝大多数是分辨率不够，虹膜太小
+            width = int(getattr(window, 'camera_config', {}).get('width', 0) or 0)
+            if width and width < 1280:
+                self.eye_hint.setText(
+                    '测不到瞳孔：当前 %d×%d 分辨率不够，改成 1280×720 后再试'
+                    % (width, int(window.camera_config.get('height', 0) or 0)))
+            else:
+                self.eye_hint.setText('测不到瞳孔：正对镜头、别低头，或光线太暗')
+            return
+        self.eye_hint.setText('运行中 · %s · %.1f fps' % (state.provider, state.fps))
+
     # ------------------------------------------------------------- 刷新
     def _refresh_preview(self) -> None:
         import cv2
@@ -1750,6 +1861,12 @@ class CameraPage(BasePage):
             max(64, self.preview.width() - 4), max(64, self.preview.height() - 4),
             Qt.KeepAspectRatio, Qt.SmoothTransformation))
         self.frame_label.setText('帧 #{:<7d}  {}  {}×{}'.format(index, stamp, width, height))
+
+        # 眼动指标：预览是 33ms 一次，指标 5Hz 足够（瞳孔是慢变量）
+        now = time.time()
+        if now - getattr(self, '_eye_last_ui', 0.0) >= 0.2:
+            self._eye_last_ui = now
+            self._refresh_eye()
 
     def _show_opening(self, service) -> None:
         """还没拿到第一帧：说清楚是在打开、超时了、还是直接失败。
@@ -1935,6 +2052,11 @@ class MonitorWindow(QMainWindow):
         # 放在窗口上而不是页面上，是为了让「不论从哪个入口启动摄像头」都能据此
         # 决定要不要自动拉起推理线程（设备准备页、命令行、脚本都会调 start_camera）。
         self.yawn_wanted: Optional[bool] = None
+        # 眼动分析（瞳孔直径 / 眨眼频率 / 眼睑开合）：与哈欠同一套线程模式，
+        # 但算法来自 eye_tool（SCRFD + MediaPipe FaceMesh 虹膜锚定）
+        self.eye_state = EyeSnapshot()
+        self.eye_worker: Optional[EyeWorker] = None
+        self.eye_wanted: Optional[bool] = None
         # 回放页「进入分析」时把「哪个库、哪一段」放这里，分析页自己去取
         self.review_selection: Optional[Dict[str, Any]] = None
         self.setWindowTitle('蓝牙生理数据采集 · 实时监测')
@@ -2327,9 +2449,9 @@ class MonitorWindow(QMainWindow):
         if index is None:
             index = int(getattr(self.cfg, 'camera_index', 0))
         return {'index': int(index),
-                'width': int(getattr(self.cfg, 'camera_width', 640)),
-                'height': int(getattr(self.cfg, 'camera_height', 480)),
-                'fps': float(getattr(self.cfg, 'camera_fps', 15.0)),
+                'width': int(getattr(self.cfg, 'camera_width', 1280)),
+                'height': int(getattr(self.cfg, 'camera_height', 720)),
+                'fps': float(getattr(self.cfg, 'camera_fps', 30.0)),
                 'quality': int(getattr(self.cfg, 'camera_quality', 80)),
                 'save_frames': bool(getattr(self.cfg, 'camera_save_frames', True)),
                 'save_video': bool(getattr(self.cfg, 'camera_save_video', True)),
@@ -2353,12 +2475,20 @@ class MonitorWindow(QMainWindow):
             wanted = bool(getattr(self.cfg, 'vision_enabled', True))
         if wanted:
             self.start_yawn_monitor()
+        # 眼动分析同理：摄像头一起来就按需拉起，任何入口都一致。
+        # 默认开启（这个功能就是用户要的），勾选框可以关掉。
+        eye_wanted = self.eye_wanted
+        if eye_wanted is None:
+            eye_wanted = True
+        if eye_wanted:
+            self.start_eye_worker()
         return db_path
 
     def stop_camera(self) -> None:
         if self.camera_service is not None:
-            # 先停推理（它在读 camera_service.latest_frame），再停采集
+            # 先停推理（它们都在读 camera_service.latest_frame），再停采集
             self.stop_yawn_monitor()
+            self.stop_eye_worker()
             self.camera_service.stop()
             self.camera_service = None
 
@@ -2465,6 +2595,54 @@ class MonitorWindow(QMainWindow):
         if enabled:
             return self.start_yawn_monitor()
         self.stop_yawn_monitor()
+        return False
+
+    # ------------------------------------------------------------- 眼动分析
+    def _write_eye_sample(self, payload: Dict[str, Any], ts: str) -> None:
+        """眼动样本入库。
+
+        走 SensorWriter 队列的原因和哈欠事件一样：数据库写入由单线程串行执行。
+        直接在推理线程里 insert 会跟摄像头写索引线程抢同一个 SQLite，
+        实测报 "database is locked"。
+        """
+        storage = self._storage()
+        if storage is None:
+            return
+        self.writer.submit(lambda: storage.insert('eye_data', payload, ts))
+
+    def start_eye_worker(self) -> bool:
+        """启动眼动推理线程。摄像头没开时返回 False。"""
+        if self.eye_worker is not None and self.eye_worker.is_alive():
+            return True
+        if self.camera_service is None:
+            return False
+
+        cfg = self.cfg
+        self.eye_state = EyeSnapshot(loading=True)
+        # 固定 auto：eye_tool 的 pick_providers 会优先 CUDA。不能跟着
+        # [vision] device 走——那个是哈欠检测的 torch 设置（现场配成 cpu），
+        # 拿它来决定眼动会让 4060 白闲着，720p 下单帧要慢好几倍。
+        # interval=0.05 → 20Hz 轮询。帧源本身 15fps，所以有效处理上限就是 15fps；
+        # 单帧 6~37ms（720p / CUDA），20Hz 占不满。眨眼只有 100~400ms，
+        # 10Hz 时 100ms 的眨眼可能只落 1 帧，漏检明显。
+        worker = EyeWorker(self.camera_service, sink=self._write_eye_sample,
+                           interval=0.05, provider='auto')
+        self.eye_worker = worker
+        worker.start()
+        print('[眼动] 推理线程已启动', flush=True)
+        return True
+
+    def stop_eye_worker(self) -> None:
+        worker, self.eye_worker = self.eye_worker, None
+        if worker is not None:
+            worker.stop()
+        self.eye_state = EyeSnapshot()
+
+    def set_eye_enabled(self, enabled: bool) -> bool:
+        """界面勾选框的入口。返回是否真的处于启用状态。"""
+        if enabled:
+            return self.start_eye_worker()
+        self.stop_eye_worker()
         return False
 
     # ------------------------------------------------------------- 设备准备
