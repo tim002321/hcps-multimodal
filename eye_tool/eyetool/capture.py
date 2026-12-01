@@ -43,6 +43,10 @@ class FfmpegCapture:
         self.channels = 1 if self.mode == 'gray' else 3
         self.color = self.mode != 'gray'
         self.note = ''            # 传输方式被迫改变时的说明（给界面/日志用）
+        # 设备真正交付的尺寸。请求的分辨率被驱动拒绝时会退到设备默认模式，
+        # 那时必须把实际尺寸回报出去，否则界面一直显示一个打不开的档。
+        self.actual_size = None
+        self.fallback = None      # 退让到默认模式时记下实际尺寸（w, h）
         self.device = params.device
         self._resolve_device()
 
@@ -184,6 +188,15 @@ class FfmpegCapture:
             self.color = mode != 'gray'
             try:
                 self._spawn(simple)
+                if simple:
+                    # 用默认模式才打开：说明请求的分辨率/帧率驱动不接受。
+                    # 记下实际尺寸，界面据此把那档标成不可用。
+                    actual = self.actual_size
+                    if actual and tuple(actual) != (int(self.width), int(self.height)):
+                        self.fallback = (int(actual[0]), int(actual[1]))
+                        print('[眼动] %d×%d 打不开，设备默认是 %d×%d'
+                              % (self.width, self.height, actual[0], actual[1]),
+                              flush=True)
                 return self
             except RuntimeError as exc:
                 last_error = exc
@@ -271,6 +284,10 @@ class FfmpegCapture:
             if frame is None:
                 continue
             self.dropped += skipped
+            if self.actual_size is None:
+                # 记下设备真正交付的尺寸：simple 模式打开时请求的分辨率被忽略了，
+                # 界面要知道实际是多少，否则会一直显示一个打不开的档
+                self.actual_size = (int(frame.shape[1]), int(frame.shape[0]))
             self._publish(frame)
 
     def _loop_raw(self):
@@ -298,6 +315,8 @@ class FfmpegCapture:
             else:
                 frame = np.frombuffer(buf, np.uint8).reshape(
                     self.height, self.width, 3)
+            if self.actual_size is None:
+                self.actual_size = (int(self.width), int(self.height))
             self._publish(frame)
 
     def read(self, timeout: float = 1.0):

@@ -133,6 +133,7 @@ class Worker(QtCore.QThread):
     failed = QtCore.pyqtSignal(str)
     status = QtCore.pyqtSignal(str)
     note = QtCore.pyqtSignal(str)
+    size_fallback = QtCore.pyqtSignal(int, int)   # 请求的分辨率打不开，实际用了多少
 
     def __init__(self, params, out_dir='', db_path='', parent=None):
         super().__init__(parent)
@@ -171,6 +172,13 @@ class Worker(QtCore.QThread):
             self.cap = FfmpegCapture(self.params.capture).start()
             if getattr(self.cap, 'note', ''):
                 self.note.emit(self.cap.note)      # 传输方式被迫变了，告诉界面
+            fallback = getattr(self.cap, 'fallback', None)
+            if fallback:
+                # 请求的分辨率驱动不接受，实际按设备默认跑：报给界面，
+                # 否则下拉里一直显示一个用不了的档，用户以为是设置没生效
+                self.params.capture.width, self.params.capture.height = (
+                    int(fallback[0]), int(fallback[1]))
+                self.size_fallback.emit(int(fallback[0]), int(fallback[1]))
         except Exception as exc:                            # noqa: BLE001
             # 把完整堆栈写文件：对话框一行放不下，而且"expected string or
             # bytes-like object, got 'NoneType'" 这种话脱离堆栈根本判不出是哪一步
@@ -417,11 +425,15 @@ class Window(QtWidgets.QMainWindow):
         self._all_modes = []             # 探测到的全部模式（tooltip 用）
         self._modes_cache = {}           # 设备名 → 模式列表，避免反复探测
         self._sizes_ready = False
+        # 这台设备的分辨率是否可用（探测成功才允许选）。采集进行中再叠加"锁定"。
+        self._size_available = False
         # 先按当前参数占位，扫描结果回来再按设备实际能力重填
         self.combo_device.blockSignals(True)
         self.combo_device.addItem(self.params.capture.device, self.params.capture.device)
         self.combo_device.blockSignals(False)
-        self._build_size_combo([])       # 空白 → 先显示常用档，探测回来再收敛
+        # 先禁用等探测：不确定这台设备支持什么之前，不给任何可选项
+        self.combo_size.addItem('探测中…', None)
+        self.combo_size.setEnabled(False)
         QtCore.QTimer.singleShot(150, self.scan_devices)
 
         self.btn_start.clicked.connect(self.toggle)
@@ -509,34 +521,49 @@ class Window(QtWidgets.QMainWindow):
         self._size_thread.start()
 
     def _on_sizes(self, device, modes):
-        self.combo_size.setEnabled(True)
         if modes:
             self._modes_cache[device] = modes
-        self._build_size_combo(modes or [{'width': w, 'height': h, 'fps': 0}
-                                         for w, h in SIZES])
+        # 空结果也交给 _build_size_combo：它会锁定当前档并禁用下拉，
+        # 而不是退回一张"可能有设备不支持档位"的固定表
+        self._build_size_combo(modes)
         if not modes:
-            self.status.setText('「%s」的分辨率探测失败，先列出常用档位' % device)
+            self.status.setText('「%s」读不到支持的分辨率，先锁定当前设置' % device)
 
     def _build_size_combo(self, modes):
         """用探测结果重填下拉：只列常用档，自动选中这台能跑的最高一档。
 
-        之前把探测到的每一档都塞进下拉（内置摄像头 8 条：1280×720 / 960×540 /
-        848×480 / 640×480 / 640×360 / 352×288 / 320×240 / 320×180），
-        320×180 这种对测眨眼毫无意义。现在只留「最高档 + 标准档」，
-        内置摄像头就一条，4K 相机三条。
+        原则：**没验证过能用的一档都不放进来**。
+        * 探测成功 → 只留「最高档 + 标准档」，内置摄像头就一条，4K 相机三条
+        * 探测失败 → 不放任何候选，只显示当前配置那一档并禁用下拉，
+          宁可不能选，也不给一个"选了打不开"的选项
         """
         from eyetool.params import pick_display_modes
 
         all_modes = list(modes or [])
-        if all_modes:
-            display = pick_display_modes(all_modes)
-        else:                                   # 探测失败：退回常用档
-            display = [{'width': w, 'height': h, 'fps': 0} for w, h in SIZES]
+        combo = self.combo_size
+        combo.blockSignals(True)
+
+        if not all_modes:
+            self._size_available = False
+            combo.clear()
+            combo.addItem('%d×%d（无法探测）' % (int(self.params.capture.width),
+                                                 int(self.params.capture.height)),
+                          (int(self.params.capture.width), int(self.params.capture.height)))
+            combo.setCurrentIndex(0)
+            combo.setEnabled(False)
+            combo.blockSignals(False)
+            combo.setToolTip('没能从这台设备读到支持的分辨率（ffmpeg 不在、设备被占用、\n'
+                             '或驱动不报告能力），所以只保留当前设置，不给选。\n'
+                             '确认 ffmpeg 可用后点「刷新」重试。')
+            self._size_modes = []
+            self._all_modes = []
+            return
+
+        self._size_available = True
+        display = pick_display_modes(all_modes)
         self._size_modes = display
         self._all_modes = all_modes
 
-        combo = self.combo_size
-        combo.blockSignals(True)
         combo.clear()
         top = (int(display[0]['width']), int(display[0]['height'])) if display else None
         for mode in display:
@@ -565,29 +592,32 @@ class Window(QtWidgets.QMainWindow):
                 changed = pick != want
                 self.params.capture.width, self.params.capture.height = pick
         combo.setCurrentIndex(max(0, index))
+        combo.setEnabled(True)
         combo.blockSignals(False)
-
-        if all_modes:
-            combo.setToolTip('这台摄像头支持 %d 档，下拉只列常用的：\n%s' % (
-                len(all_modes),
-                ' / '.join('%d×%d' % (m['width'], m['height']) for m in all_modes)))
+        # 采集中不允许改分辨率：重置列表时也要保持锁定
+        self._set_size_locked(self.worker is not None)
         if changed:
             # 陈述，不是报错：原来写「3840×2160 不被支持」看着像出故障
             self.status.setText('分辨率按这台设备自动定为 %d×%d'
                                 % (self.params.capture.width, self.params.capture.height))
-        if display:
-            save_prefs(self.params.capture.device,
-                       self.params.capture.width, self.params.capture.height)
+        save_prefs(self.params.capture.device,
+                   self.params.capture.width, self.params.capture.height)
 
     def _sync_size_combo(self):
-        """把下拉对齐到当前参数（候选来自最近一次探测结果）。"""
-        modes = self._size_modes or [{'width': w, 'height': h, 'fps': 0} for w, h in SIZES]
-        self._build_size_combo(modes)
+        """把下拉对齐到当前参数（候选来自最近一次探测结果）。
+
+        还没探测过就什么都不做——不能用固定表顶替，那会把设备不支持的档
+        放进下拉（内置摄像头选 1080p，ffmpeg 只会报 Could not set video options）。
+        """
+        if not self._size_modes:
+            return
+        self._build_size_combo(self._size_modes)
 
     def _set_size(self, width, height):
         self.params.capture.width = int(width)
         self.params.capture.height = int(height)
-        self._build_size_combo(self._size_modes)
+        if self._size_modes:
+            self._build_size_combo(self._size_modes)
 
     def _set_camera_controls(self, enabled):
         """扫描按钮状态。设备/分辨率下拉**不禁用**：采集时换一台也能用，
@@ -622,9 +652,42 @@ class Window(QtWidgets.QMainWindow):
         self.worker.failed.connect(self.on_fail)
         self.worker.status.connect(self.status.setText)
         self.worker.note.connect(self.on_note)
+        self.worker.size_fallback.connect(self.on_size_fallback)
         self.worker.start()
         self.btn_start.setText('停止')
         self.status.setText('运行中')
+        self._set_size_locked(True)           # 采集开始就锁住分辨率
+
+    def on_size_fallback(self, width, height):
+        """请求的分辨率打不开，设备按默认尺寸出图：把那档从候选里删掉。
+
+        探测（-list_options）报的支持度和实际能不能开并不总是一致。这种档
+        留着只会让人反复踩坑，所以发现一次就永久移除（本次运行内），
+        并把实际尺寸补进候选。
+        """
+        actual = (int(width), int(height))
+        data = self.combo_size.currentData()
+        bad = None
+        if isinstance(data, (tuple, list)):
+            bad = (int(data[0]), int(data[1]))
+
+        def size_of(mode):
+            return (int(mode['width']), int(mode['height']))
+
+        keep = [m for m in self._size_modes if size_of(m) != bad]
+        cached = self._modes_cache.get(self.params.capture.device)
+        if cached:
+            self._modes_cache[self.params.capture.device] = [
+                m for m in cached if size_of(m) != bad]
+        if not any(size_of(m) == actual for m in keep):
+            keep.append({'width': actual[0], 'height': actual[1], 'fps': 0})
+
+        self._size_modes = keep
+        self.params.capture.width, self.params.capture.height = actual
+        self._build_size_combo(keep)
+        if bad:
+            self.status.setText('%d×%d 这台设备打不开，已按默认 %d×%d 运行'
+                                % (bad[0], bad[1], actual[0], actual[1]))
 
     def on_note(self, text):
         """摄像头实际用的传输方式。YUYV 设备带宽有限，1080p 只有 ~14fps，
@@ -642,6 +705,31 @@ class Window(QtWidgets.QMainWindow):
                             ('YUYV' if 'rawvideo' in text else 'MJPG'))
         self.status.setToolTip(text)
 
+    def _set_size_locked(self, locked):
+        """采集进行中锁住分辨率下拉。
+
+        改分辨率必须重开视频流：中途重开会丢帧、时间轴出现断口，眨眼和瞳孔
+        曲线跟着断；而且 DShow 下重开要 1~6 秒（4K 首帧更慢）。
+        所以采集时不接受修改，停止后才能改。设备下拉不受影响（换设备是并列
+        的需求，走的是显式的"重新打开"路径）。
+        """
+        available = bool(getattr(self, '_size_available', False))
+        self.combo_size.setEnabled(available and not locked)
+        if locked:
+            self.combo_size.setToolTip(
+                '采集进行中，分辨率已锁定。\n停止采集后可以修改（改分辨率要重开视频流）。')
+        elif not available:
+            self.combo_size.setToolTip(
+                '没能从这台设备读到支持的分辨率，暂时不能用。\n'
+                '确认 ffmpeg 可用后点「刷新」重试。')
+        else:
+            modes = self._all_modes or []
+            self.combo_size.setToolTip(
+                '这台摄像头支持 %d 档，下拉里只列能用的常用档：\n%s\n\n'
+                '（采集进行中会锁定，停止后可改）' % (
+                    len(modes),
+                    ' / '.join('%d×%d' % (m['width'], m['height']) for m in modes)))
+
     def _stop_worker(self):
         if self.worker is not None:
             self.worker.stop()
@@ -649,6 +737,7 @@ class Window(QtWidgets.QMainWindow):
             self.save_csv()
             self.worker = None
         self.btn_start.setText('开始')
+        self._set_size_locked(False)          # 停止后放开分辨率
 
     def toggle(self):
         if self.worker is None:
@@ -659,10 +748,58 @@ class Window(QtWidgets.QMainWindow):
 
     def on_fail(self, msg):
         self.status.setText(msg)
-        QtWidgets.QMessageBox.warning(self, '出错了', msg)
         self.worker = None
         self.btn_start.setText('开始')
-        self._set_camera_controls(True)       # 打不开时把设备下拉放开，好换一台再试
+        self._set_camera_controls(True)       # 打不开时放开扫描键，好换一台再试
+        self._set_size_locked(False)          # 分辨率也放开（若这台设备本来就探不到，内部仍会禁用）
+        # 分辨率被设备拒绝：把这一档从下拉里删掉，换下一档自动重试。
+        # 探测（-list_options）报的支持度有时和实际不符，这种"列出来却打不开"
+        # 的档必须当场作废，否则用户下次还会踩同一颗雷。
+        if self._is_size_error(msg) and self._drop_bad_size(msg):
+            return
+        QtWidgets.QMessageBox.warning(self, '出错了', msg)
+
+    @staticmethod
+    def _is_size_error(msg):
+        text = (msg or '').lower()
+        return ('could not set video options' in text
+                or 'cannot set video options' in text
+                or 'set video options' in text
+                or 'inappropriate ioctl' in text)
+
+    def _drop_bad_size(self, msg):
+        """删掉打不开的那一档并换下一档重开。没有可选档时返回 False。"""
+        data = self.combo_size.currentData()
+        if not isinstance(data, (tuple, list)):
+            return False
+        bad = (int(data[0]), int(data[1]))
+
+        def size_of(mode):
+            return (int(mode['width']), int(mode['height']))
+
+        # 从候选里剔除；缓存也要剔，否则切回这台设备又冒出来
+        remaining = [m for m in self._size_modes if size_of(m) != bad]
+        cached = self._modes_cache.get(self.params.capture.device) or []
+        if cached:
+            self._modes_cache[self.params.capture.device] = [
+                m for m in cached if size_of(m) != bad]
+
+        if not remaining:
+            self._size_modes = []
+            self.combo_size.blockSignals(True)
+            self.combo_size.clear()
+            self.combo_size.blockSignals(False)
+            self.combo_size.setEnabled(False)
+            self.combo_size.setToolTip('这台设备没有能打开的分辨率：%s' % (msg or '')[:200])
+            self.status.setText('%d×%d 打不开，这台设备没有其它可用档' % bad)
+            return False
+
+        self._size_modes = remaining
+        self._build_size_combo(remaining)          # 重填并自动选第一档
+        pick = (int(self.params.capture.width), int(self.params.capture.height))
+        self.status.setText('%d×%d 打不开，已换到 %d×%d 重试' % (bad + pick))
+        self._start_worker()
+        return True
 
     def on_update(self, payload):
         if self.status.text() != '运行中' and not getattr(self, 'transport_note', ''):
