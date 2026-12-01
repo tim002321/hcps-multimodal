@@ -9,6 +9,7 @@ __pycache__/
 
 # ---- 虚拟环境与 IDE ----
 .venv/
+shifeiyuantwo/
 .idea/
 .vs/
 *.iml
@@ -19,6 +20,8 @@ dist/
 
 # ---- 运行时输出 ----
 pic_save/
+output/
+输出/
 
 # 采集数据：会话库 / 摄像头帧库 / JSONL 输出，单个可达数百 MB，不进版本库
 # （代码会自己建库；需要样本数据请放进 data/samples/ 并单独加白名单）
@@ -28,7 +31,7 @@ AAAwindows_code/ecg_data.jsonl
 # 自检/冒烟测试跑出来的结果库（任何层级的「实验结果」目录）
 实验结果/
 
-# 推理模型权重：单个 6~13MB，用 debug_tools/vision/fetch_models.py 获取，不进版本库
+# 推理模型权重：单个 6~13MB，用 tools/vision/fetch_models.py 获取，不进版本库
 AAAwindows_code/models/*.pt
 AAAwindows_code/models/*.onnx
 AAAwindows_code/models/*.part
@@ -38,70 +41,56 @@ AAAwindows_code/models/*.part
 AAAwindows_code/ui_shots/
 
 # ============================================================
-# 2026-11-21 追加：多子项目的产物、临时文件与大体量数据
+# 本机分支追加：离线分析产物与大体积数据
 # ============================================================
+# 分离出来的信号库（9 个会话，2.1 GB）与分段结果（63 个 trial，1.0 GB）
+信号库/
+实验分段/
 
-# ---- 打包 / 构建产物 ----
-eye_build/
-face_tool/build/
-face_tool/dist*/
-face_tool/_old/
-**/_old/
-**/_prev_*/
+# 报告图集（92 张 PNG）与人工核对截图
+图集/
+视觉标签核对/
 
-# ---- 模型权重与第三方模型文件（自备，见 README）----
-AAAwindows_code/models/*.pt
-AAAwindows_code/models/*.onnx
-AAAwindows_code/models/*.dat
-AAAwindows_code/models/*.part
+# 视觉对比实验：只留结论文档与逐帧 CSV，图片/PDF 不进库
+视觉对比_20261118/**/*.png
+视觉对比_20261118/**/*.jpg
+视觉对比_20261118/**/*.pdf
 
-# ---- 临时文件、演示脚本与截图 ----
-_tmp_*/
-_tmp_*
-_shot_*.png
-_shot_*.py
-_demo_*.png
-_demo_*.py
-_run_*.py
-_export_*.py
-*.genie
+# 根目录的启动截图与二进制报告
+启动截图*.png
+试飞院实验数据分析报告.docx
 
-# ---- 离线分析输出 ----
-eye_roi_demo/
-face_roi_demo/
-face_68_demo/
+# 数据库临时文件
+*.db-shm
+*.db-wal
 
-# ---- 采集原始数据（体积大、含被试信息）----
-AAAwindows_code/眼动数据_*.csv
-AAAwindows_code/眼动数据_*.txt
-mental_math_results/
+# 运行时采集日志（单文件可达 150 MB 以上）
+ecg_data.jsonl
+*.log
+build_log.txt
 
-# ---- 本机设置（含现场设备 IP，不应进库）----
-debug_tools/eye/.eye_live_gui.json
+# 视觉回填运行日志（本地产物）
+视觉回填_*.txt
 
-# ---- 回滚备份目录 ----
-_backup_*/
+# ============================================================
+# 眼动工具（eye_tool/）：只提交代码，运行产物不进库
+# ============================================================
+# out/ 是采集输出：截图、实时 CSV、错误日志、离线标注图，单次录制几十 MB
+eye_tool/out/
 
-# ---- 仓库快照（本地备份产物）----
-_bundle/
+# 界面里选的摄像头/分辨率（本机偏好，换电脑没意义）
+eye_tool/out/camera_prefs.json
+AAAwindows_code/data/camera_prefs.json
 
-# ---- face_tool 运行产物 ----
-face_tool/output/
-face_tool/facetool/output/
-face_tool/_scan_test/
-face_tool/_test_out/
-face_tool/_test_gui/
-face_tool/.gui_state.json
-face_tool/**/__pycache__/
+# 眼动工具的人脸检测模型：2.4MB 二进制、且 InsightFace 原模型限非商用，
+# 不放进公开仓库；分发包（zip）里会带上，别人解压即可用
+eye_tool/models/*.onnx
 
-# ---- 凭据与取数口令（公开仓库，严禁入库）----
-mental_math_passcode.txt
-*passcode*.txt
-*.pem
-*.key
-id_rsa*
-.env
-.env.*
+# 分发包（本地打包产物）
+eye_tool_眼动分析工具_*.zip
 
-# ---- 文档渲染中间产物 ----
-_pdfsrc/
+# ---- 本机数据 / 编辑器配置（2026-12） ----
+# 实验数据目录 3.6 GB，只留在本机；要归档另走 _archive/
+最新实验数据/
+视觉回填日志.txt
+.vscode/

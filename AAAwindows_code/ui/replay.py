@@ -19,7 +19,6 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-from core import media_paths as media
 from core.db_storage import db_total_size, is_empty_db
 from ui.buffers import LiveBuffers
 
@@ -224,71 +223,170 @@ def _tables(conn: sqlite3.Connection) -> List[str]:
         "SELECT name FROM sqlite_master WHERE type='table'")]
 
 
-def camera_columns(conn: sqlite3.Connection) -> set:
-    """camera_frames 的列名集合；没有这张表返回空集。"""
-    if 'camera_frames' not in _tables(conn):
-        return set()
-    return {row[1] for row in conn.execute('PRAGMA table_info(camera_frames)')}
+def _read_file(path: str) -> bytes:
+    try:
+        with open(path, 'rb') as handle:
+            return handle.read()
+    except OSError:
+        return b''
 
 
-def camera_frame_refs(db_path: str) -> List[Dict[str, Any]]:
-    """只读元数据，返回「这一帧怎么取」，**不把图片读进内存**。
+def _camera_sql(conn: sqlite3.Connection) -> str:
+    """按表结构取帧：新格式 jpeg 为空、图片在 file 指向的文件里。
 
-    新库（照片存文件）：{'time','frame_index','jpeg_path'}
-    老库（jpeg BLOB）  ：{'time','frame_index','jpeg'}
-    两者都有列时优先 file_name，空串回落到 jpeg。
+    统一取成四列 (time, frame_index, jpeg, file)，老库没有 file 列就补 NULL，
+    这样上层不用到处判断版本。
+    """
+    try:
+        columns = {row[1] for row in conn.execute('PRAGMA table_info("camera_frames")')}
+    except sqlite3.Error:
+        return 'SELECT time, frame_index, jpeg, NULL FROM camera_frames ORDER BY frame_index'
+    if 'file' in columns:
+        return ('SELECT time, frame_index, jpeg, file FROM camera_frames'
+                ' ORDER BY frame_index')
+    return 'SELECT time, frame_index, jpeg, NULL FROM camera_frames ORDER BY frame_index'
 
-    为什么要这样拆：一次 1 小时的 15fps 采集有 5 万多帧，若在这里读成 list，
-    回放光图片就要占 2GB 常驻内存。调用方按需逐帧读盘即可。
+
+def _abs_frame_path(db_path: str, rel: Optional[str]) -> str:
+    if not rel:
+        return ''
+    if os.path.isabs(rel):
+        return rel
+    return os.path.join(os.path.dirname(os.path.abspath(db_path)), *rel.split('/'))
+
+
+def find_session_video(db_path: str) -> Optional[Dict[str, Any]]:
+    """找这个会话录的 mp4，并算出**真实帧率**。
+
+    2026-12 起默认不再逐帧存 JPEG，库里也就没有 camera_frames，回放画面只能
+    从 mp4 出。
+
+    为什么要算真实帧率：mp4 是按目标帧率（30）写的，但实际采集帧率往往低一点
+    （掉帧、写盘慢）。实测 14 段会话，视频时长比墙钟短 2~12 秒，长得越久差越多。
+    所以库里记了视频首帧/末帧的绝对时间，回放按 `帧数 / (末-首)` 折算，
+    这样"回放到第 90 秒"取到的就是第 90 秒的画面。老库没有这两列，只能退回
+    目标帧率（会有几分钟的漂移）。
+
+    返回 {'path', 'start', 'fps', 'frames', 'span', 'drift'}；没有视频返回 None。
+    """
+    if not os.path.exists(db_path):
+        return None
+    conn = sqlite3.connect('file:{}?mode=ro'.format(db_path), uri=True)
+    try:
+        if 'camera_sessions' not in _tables(conn):
+            return None
+        cols = {row[1] for row in conn.execute('PRAGMA table_info("camera_sessions")')}
+        has_span = 'video_started_at' in cols and 'video_ended_at' in cols
+        sql = ('SELECT started_at, target_fps, video, video_frames'
+               + (', video_started_at, video_ended_at' if has_span else ', NULL, NULL')
+               + " FROM camera_sessions WHERE video IS NOT NULL AND video != ''"
+                 ' ORDER BY id DESC LIMIT 1')
+        row = conn.execute(sql).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row:
+        return None
+
+    started_at, target_fps, rel, frames, v_start, v_end = row
+    path = _abs_frame_path(db_path, rel)
+    if not path or not os.path.exists(path):
+        return None
+
+    # 起点优先用视频首帧时间（比"会话开始"准），没有就退回会话开始
+    start = _to_epoch(v_start or started_at or '')
+    fps = float(target_fps or 30.0)
+    span = 0.0
+    if v_start and v_end:
+        span = _to_epoch(v_end) - _to_epoch(v_start)
+        if span > 0 and frames:
+            fps = float(frames) / span        # 真实帧率
+    return {'path': path, 'start': start, 'fps': fps,
+            'frames': int(frames or 0), 'span': span,
+            'drift': (span - float(frames) / float(target_fps or 30.0)) if span and frames else 0.0}
+
+
+class VideoTrack:
+    """mp4 → 按时间取一帧，供回放页当画面用。
+
+    回放是"按时间轴跳着要帧"（拖进度、改倍速），所以不能顺序读；
+    但每次 seek 到关键帧再解码要 5~20 ms，30fps 下太贵。折中：
+    目标帧和当前帧离得近就连续读，离得远才 seek。
+    """
+
+    def __init__(self, path: str, start_epoch: float, fps: float = 30.0):
+        import cv2
+        self.path = path
+        self.start = float(start_epoch or 0.0)
+        self.fps = max(1.0, float(fps or 30.0))
+        self.cap = cv2.VideoCapture(path)
+        self._pos_frame = -1          # 当前解码位置（帧号）
+        self.error = '' if self.cap.isOpened() else '打不开视频：{}'.format(path)
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.cap is not None and self.cap.isOpened())
+
+    def duration(self) -> float:
+        if not self.ok:
+            return 0.0
+        frames = self.cap.get(__import__('cv2').CAP_PROP_FRAME_COUNT) or 0
+        return max(0.0, frames / self.fps)
+
+    def frame_at(self, t_epoch: float):
+        """取 t_epoch 时刻对应的一帧（BGR）。失败返回 None（画面保持上一帧）。"""
+        import cv2
+        if not self.ok:
+            return None
+        offset = max(0.0, float(t_epoch) - self.start)
+        target = int(offset * self.fps)
+        total = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total and target >= total:
+            target = total - 1
+        if target < 0:
+            return None
+        gap = target - self._pos_frame
+        frame = None
+        if 0 < gap <= 5:                       # 顺路：连读几帧
+            for _ in range(gap):
+                ok, frame = self.cap.read()
+                if not ok:
+                    self._pos_frame = -1
+                    return None
+                self._pos_frame += 1
+            return frame
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, target)
+        ok, frame = self.cap.read()
+        self._pos_frame = target if ok else -1
+        return frame if ok else None
+
+    def close(self) -> None:
+        try:
+            if self.cap is not None:
+                self.cap.release()
+        except Exception:                                 # noqa: BLE001
+            pass
+        self.cap = None
+
+
+def load_camera_rows(db_path: str) -> List[tuple]:
+    """读一个库里的摄像头帧索引 [(time, frame_index, jpeg, 绝对路径)]。
+
+    老库返回的 jpeg 是 BLOB；新库 jpeg 是空串、路径指向会话目录下的
+    camera_<时间戳>/frames/000001.jpg，用到哪一帧才去读。
     """
     if not os.path.exists(db_path):
         return []
     conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
     try:
-        cols = camera_columns(conn)
-        if not cols:
+        if 'camera_frames' not in _tables(conn):
             return []
-        # 按 id（自增主键 = 插入顺序）排，**不能按 frame_index**：
-        # 采集中途改分辨率/设备号会重开一路 CameraCapture，新的一路帧号从 0 重新计，
-        # 按帧号排会把两段数据交错在一起 —— 实测「时间倒退 2 次、画面来回跳」。
-        if 'file_name' in cols:
-            base = media.frames_dir(db_path)
-            refs: List[Dict[str, Any]] = []
-            for ts, index, name in conn.execute(
-                    'SELECT time, frame_index, file_name FROM camera_frames ORDER BY id'):
-                ref: Dict[str, Any] = {'time': ts, 'frame_index': index}
-                if name:
-                    ref['jpeg_path'] = os.path.join(base, name)
-                else:
-                    ref['jpeg'] = b''
-                refs.append(ref)
-            return refs
-        if 'jpeg' in cols:
-            return [{'time': ts, 'frame_index': index, 'jpeg': jpeg or b''}
-                    for ts, index, jpeg in conn.execute(
-                        'SELECT time, frame_index, jpeg FROM camera_frames ORDER BY id')]
-        return []
+        rows = conn.execute(_camera_sql(conn)).fetchall()
     finally:
         conn.close()
-
-
-def load_camera_rows(db_path: str) -> List[tuple]:
-    """读一个库里的摄像头帧 [(time, frame_index, jpeg)]；没有表返回空。
-
-    签名与老版本一致（tools 里的导出/合并脚本不用改），内部按需读盘。
-    小规模用它可以；回放主路径用 camera_frame_refs + 逐帧读，避免整库进内存。
-    """
-    rows: List[tuple] = []
-    for ref in camera_frame_refs(db_path):
-        jpeg = ref.get('jpeg')
-        if jpeg is None:
-            try:
-                with open(ref['jpeg_path'], 'rb') as fp:
-                    jpeg = fp.read()
-            except (OSError, KeyError):
-                jpeg = b''
-        rows.append((ref['time'], ref['frame_index'], jpeg))
-    return rows
+    return [(ts, idx, jpeg or b'', _abs_frame_path(db_path, rel))
+            for ts, idx, jpeg, rel in rows]
 
 
 def find_camera_companion(db_path: str, max_seconds: float = 900.0) -> Optional[str]:
@@ -354,20 +452,19 @@ def load_db_packets(db_path: str, limit_seconds: Optional[float] = None,
         battery_groups = (_load_groups(conn, BRACELET_TABLES['battery'])
                           if 'battery' in want else empty)
         tables = _tables(conn)
-        # 摄像头帧只取"引用"，图片等回放真正用到时再逐帧读盘（见 camera_frame_refs）
-        has_camera = 'camera' in want and 'camera_frames' in tables
+        camera_rows = []
+        if 'camera' in want and 'camera_frames' in tables:
+            camera_rows = conn.execute(_camera_sql(conn)).fetchall()
     finally:
         conn.close()
 
-    camera_refs: List[Dict[str, Any]] = camera_frame_refs(db_path) if has_camera else []
-
     # 兼容旧数据：老版本把帧单独存在 camera_YYYYmmdd_HHMMSS.db 里，
     # 这里按时间就近配对，让一次回放也能同时拿到摄像头画面
-    if not camera_refs and 'camera' in want:
+    if not camera_rows and 'camera' in want:
         companion = find_camera_companion(db_path)
         if companion:
-            camera_refs = camera_frame_refs(companion)
-            if camera_refs:
+            camera_rows = load_camera_rows(companion)
+            if camera_rows:
                 print('[回放] 会话库没有摄像头帧，自动配对 {}'.format(os.path.basename(companion)),
                       flush=True)
 
@@ -396,8 +493,10 @@ def load_db_packets(db_path: str, limit_seconds: Optional[float] = None,
         packets.append((_to_epoch(ts), 'bracelet', {'肤温': values[0]}))
     for ts, values in sorted(battery_groups.items()):
         packets.append((_to_epoch(ts), 'bracelet', {'电量': values[0]}))
-    for ref in camera_refs:
-        packets.append((_to_epoch(ref['time']), 'camera', ref))
+    for ts, frame_index, jpeg, rel in camera_rows:
+        packets.append((_to_epoch(ts), 'camera',
+                        {'jpeg': jpeg or b'', 'file': _abs_frame_path(db_path, rel),
+                         'frame_index': frame_index, 'time': ts}))
 
     packets.sort(key=lambda item: item[0])
     if time_range:
@@ -477,6 +576,50 @@ def load_yawn_events(db_path: str, start: Optional[float] = None,
         payload.setdefault('time', _to_epoch(stamp))
         events.append(payload)
     return events
+
+
+def load_vision_frames(db_path: str, start: Optional[float] = None,
+                       end: Optional[float] = None) -> Optional[List[Dict[str, Any]]]:
+    """读会话库里的逐秒视觉汇总（vision_frames）。
+
+    返回 None 表示这个库没有该表（旧版本录的），与"有表但一条记录都没有"要区分开。
+    每条记录形如：
+        {"has_face":true,"face_ratio":1.0,"prob_mean":0.12,"prob_max":0.4,
+         "state":"normal","fatigue":"normal","yawn_count":0,...}
+    """
+    if not db_path or db_path.lower().endswith('.jsonl'):
+        return None
+    try:
+        conn = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        present = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'vision_frames' not in present:
+            return None
+        query = 'SELECT time, value FROM vision_frames'
+        params: Tuple[Any, ...] = ()
+        if start is not None and end is not None:
+            query += ' WHERE time >= ? AND time <= ?'
+            params = (datetime.fromtimestamp(start).strftime(TIME_FORMAT),
+                      datetime.fromtimestamp(end).strftime(TIME_FORMAT))
+        query += ' ORDER BY time'
+        rows = conn.execute(query, params).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+    frames: List[Dict[str, Any]] = []
+    for stamp, value in rows:
+        try:
+            payload = json.loads(value) if isinstance(value, str) else dict(value)
+        except (TypeError, ValueError):
+            payload = {}
+        payload.setdefault('time', _to_epoch(stamp))
+        frames.append(payload)
+    return frames
 
 
 def load_packets(path: str, limit_seconds: Optional[float] = None,
@@ -618,17 +761,13 @@ class ReplayPlayer(threading.Thread):
                 elif kind == 'bracelet':
                     self.buffers.publish_bracelet(decoded)
                 elif kind == 'camera':
-                    # 新库只存文件名：真正播到这一帧才读盘，避免整库图片常驻内存。
-                    # 文件被删或挪走时给空帧，回放继续，不中断。
-                    jpeg = decoded.get('jpeg')
-                    if jpeg is None:
-                        try:
-                            with open(decoded.get('jpeg_path') or '', 'rb') as fp:
-                                jpeg = fp.read()
-                        except (OSError, TypeError):
-                            jpeg = b''
+                    jpeg = decoded.get('jpeg') or b''
+                    if not jpeg and decoded.get('file'):
+                        # 新格式：图片在会话目录下的文件夹里，用到这一帧才读，
+                        # 不再把整段录像的 JPEG 一次性读进内存（一小时约 3 GB）
+                        jpeg = _read_file(decoded['file'])
                     self.buffers.publish_camera_frame(
-                        jpeg or b'', decoded.get('frame_index', 0),
+                        jpeg, decoded.get('frame_index', 0),
                         decoded.get('time', ''))
             if not self.loop:
                 return

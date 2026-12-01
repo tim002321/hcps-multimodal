@@ -96,6 +96,21 @@ class SensorWriter:
         """立即提交数据库事务。"""
         self._flush()
 
+    def drain(self, timeout=8.0):
+        """等队列里**已经提交**的任务全部执行完，返回是否等到。
+
+        实现是在队尾插一个哨兵：它被执行到，就说明它前面的任务都跑完了。
+        切换会话前必须调一次——否则旧库关掉时，队列里还排着写旧库的任务，
+        那批数据会直接丢（报 "Cannot operate on a closed database"）。
+        期间新提交的任务会排在哨兵之后，不受影响。
+        """
+        done = threading.Event()
+        try:
+            self.queue.put_nowait(done.set)
+        except queue.Full:
+            return False
+        return done.wait(timeout)
+
     # ------------------------------------------------------------------
     # 线程主体
     # ------------------------------------------------------------------

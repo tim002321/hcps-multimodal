@@ -1,0 +1,4 @@
+# 看板服务依赖（Python 3.10+）
+fastapi>=0.115,<1.0
+uvicorn>=0.30,<1.0
+python-multipart>=0.0.9

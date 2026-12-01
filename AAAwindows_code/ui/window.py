@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import time
 from collections import deque
 from datetime import datetime
@@ -16,9 +15,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QImage, QPixmap
-from PyQt5.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFrame,
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
                              QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
                              QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                              QProgressBar, QScrollArea, QStackedWidget, QTabWidget,
@@ -26,12 +25,13 @@ from PyQt5.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFrame,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from core.config import DATA_DIR, Config
-from core import media_paths as media
 from core.device_status import STATE_TEXT, DeviceStatus
 from devices.camera_receiver import CameraService
+from devices.eye_worker import EyeSnapshot, EyeWorker
 from ui import theme
 from ui.base import BasePage, CHART_COLORS, ChannelGridPage, ac_couple
-from ui.buffers import (ECG_ACCEL_RATE, ECG_RATE, RESP_RATE, LiveBuffers, ecg_signal_quality,
+from ui.buffers import (ECG_ACCEL_RATE, ECG_RATE, RESP_RATE, LiveBuffers, clean_ecg_display,
+                        ecg_signal_quality,
                         estimate_heart_rate, estimate_resp_rate, resp_has_signal)
 from ui.pages_extra import AnalysisPage, EmgPage, EyePage, RecognizePage
 from ui.profile import DATA_DEVICES
@@ -108,12 +108,10 @@ class PrepPage(BasePage):
         banner_row.addWidget(self.overall_pill, 0)
         self.content.addLayout(banner_row)
 
-        self.device_items = list(self.DEVICES)
-
         cards = QHBoxLayout()
         cards.setSpacing(8)
         self.device_widgets: Dict[str, Dict[str, Any]] = {}
-        for key, title, hint in self.device_items:
+        for key, title, hint in self.DEVICES:
             card = Card(title, hint)
             row = QHBoxLayout()
             marker = dot(theme.PALETTE['text_faint'])
@@ -195,16 +193,10 @@ class PrepPage(BasePage):
             detail = item.get('detail') or '—'
             widgets['detail'].setText(detail)
 
-        def st(key: str) -> str:
-            return states.get(key, {}).get('state', 'idle')
-
-        keys = [item[0] for item in self.device_items]
-        status = {key: st(key) for key in keys}
-        ready = all(value == 'connected' for value in status.values())
-        connected = [title for key, title, _hint in self.device_items
-                     if status.get(key) == 'connected']
-        total = len(keys)
-
+        ecg = states.get('ecg', {}).get('state', 'idle')
+        bracelet = states.get('bracelet', {}).get('state', 'idle')
+        camera = states.get('camera', {}).get('state', 'idle')
+        ready = all(state == 'connected' for state in (ecg, bracelet, camera))
         if ready:
             self.overall_pill.setText('设备已就绪')
             self.overall_pill.setStyleSheet(
@@ -217,24 +209,20 @@ class PrepPage(BasePage):
                                       .format(theme.PALETTE['green'], theme.PALETTE['green']))
             self.connect_button.setText('已连接')
         else:
-            self.overall_pill.setText('已连接 {}/{}'.format(len(connected), total))
+            connected = [name for name, state in (('心电贴', ecg), ('手环', bracelet),
+                                                  ('摄像头', camera)) if state == 'connected']
+            self.overall_pill.setText('已连接 {}/3'.format(len(connected)))
             self.overall_pill.setStyleSheet(
                 f'border-radius: 2px; padding: 3px 12px; font-size: {theme.pt(theme.FS_BASE)};'
                 ' background-color: #F7F7F7; border: 1px solid #B0B0B0; color: #555555;')
-            waiting = [title for key, title, _hint in self.device_items
-                       if status.get(key) != 'connected']
             if not connected:
                 self.banner.setText('尚未连接设备，点击「开始连接」扫描蓝牙并打开摄像头')
             else:
-                self.banner.setText('已连接：{}　等待：{}'.format(
-                    '、'.join(connected), '、'.join(waiting)))
+                self.banner.setText('已连接：{}　等待其余设备…'.format('、'.join(connected)))
             self.banner.setStyleSheet('background-color: #F7F7F7; border: 1px solid #B0B0B0;'
                                       ' padding: 8px 12px; color: #555555; font-weight: bold;')
             self.connect_button.setText('重新连接')
 
-        # 连接流程逐条打勾：顺序固定为 扫描 → 心电 → 手环 → 摄像头 → 就绪
-        ecg, bracelet = status.get('ecg', 'idle'), status.get('bracelet', 'idle')
-        camera = status.get('camera', 'idle')
         step_states = [
             'done' if ecg in ('connecting', 'connected') or bracelet in ('connecting', 'connected')
             else ('run' if 'scanning' in (ecg, bracelet) else 'wait'),
@@ -244,7 +232,6 @@ class PrepPage(BasePage):
             'done' if camera == 'connected' else ('run' if camera == 'connecting' else 'wait'),
             'done' if ready else 'wait',
         ]
-
         marks = {'done': ('√', theme.PALETTE['green']), 'run': ('→', theme.PALETTE['amber']),
                  'wait': ('○', '#777777')}
         base = ('① 扫描蓝牙广播', '② 连接心电贴', '③ 连接绿光手环',
@@ -291,7 +278,10 @@ class EcgPage(ChannelGridPage):
 
     def channel_data(self, snapshot: Dict[str, Any]):
         fs_ecg, fs_resp, fs_accel = self._rates(snapshot)
-        ecg = snapshot['ecg']
+        raw_ecg = snapshot['ecg']
+        # 曲线画清理后的（去饱和竖线、去 50Hz、去基线漂移），数字仍读原始值，
+        # 免得"ADC"这一栏显示的是一串处理过的数
+        ecg = clean_ecg_display(raw_ecg, fs_ecg)
         accel = snapshot['ecg_accel']
         temp = snapshot['temp']
 
@@ -301,7 +291,7 @@ class EcgPage(ChannelGridPage):
             return f'{values[-1]:.{digits}f}'
 
         return {
-            'ecg': (ecg, fs_ecg, last(ecg)),
+            'ecg': (ecg, fs_ecg, last(raw_ecg)),
             'resp': (snapshot['resp'], fs_resp, last(snapshot['resp'], 1)),
             'accx': (accel['x'], fs_accel, last(accel['x'], 2)),
             'accy': (accel['y'], fs_accel, last(accel['y'], 2)),
@@ -337,7 +327,7 @@ class EcgPage(ChannelGridPage):
             f'border-radius: 2px; padding: 3px 10px; font-size: {theme.pt(theme.FS_SMALL)};'
             f'background-color: #F7F7F7; border: 1px solid {color}; color: {color};')
 
-        bpm = estimate_heart_rate(ecg, fs_ecg)
+        bpm = self._heart_rate(snapshot, fs_ecg, quality_text)
         # 有数就不挂方法论说明，没数才显示信号状态
         self.tile_hr.set_value(f'{bpm:.0f}' if bpm else '--',
                                note='' if bpm else quality_text)
@@ -352,9 +342,47 @@ class EcgPage(ChannelGridPage):
             self.tile_resp.set_value('--', note='无呼吸数据')
         age = snapshot['ages'].get('ecg')
         state = '未连接' if age is None else ('接收中' if age < 3 else f'{age:.0f} 秒无数据')
+        cfg = getattr(self.window_ref, 'cfg', None)
+        hr_win = int(getattr(cfg, 'hr_window_sec', 30) or 30)
+        hr_upd = int(getattr(cfg, 'hr_update_sec', 5) or 5)
         self.info_label.setText(
             f'状态 {state} · 心电包 {counters["ecg_packets"]} · 采样点 '
-            f'{counters["ecg_samples"]}')
+            f'{counters["ecg_samples"]} · 心率 {hr_win}s 窗 / {hr_upd}s 出值')
+
+    def _heart_rate(self, snapshot: Dict[str, Any], fs_ecg: float,
+                    quality_text: str) -> Optional[float]:
+        """按 [hr] 配置出心率：长窗统计、低频出值。
+
+        窗口取 `LiveBuffers.ecg_hr`（默认 30s），与曲线用的 12s 缓冲分开：
+        窗口越长 R 峰越多、中位 RR 越稳，代价是负荷突变后要等十几秒才反映出来 ——
+        这是为了准确刻意换的。
+        两次计算之间沿用上一次的值，避免数字每秒乱跳；连续算不出来超过两个
+        刷新周期才清空显示 `--`。
+        """
+        cfg = getattr(self.window_ref, 'cfg', None)
+        update_sec = float(getattr(cfg, 'hr_update_sec', 5.0) or 5.0)
+        min_beats = int(getattr(cfg, 'hr_min_beats', 10) or 10)
+
+        now = time.monotonic()
+        cached = getattr(self, '_hr_cache', None)
+        if getattr(self, '_hr_at', 0.0) and (now - self._hr_at) < update_sec:
+            return cached
+
+        series = snapshot.get('ecg_hr')
+        if series is None or len(series) == 0:          # 兼容旧缓冲（没有 ecg_hr 的调用方）
+            series = snapshot['ecg']
+        bpm = estimate_heart_rate(np.asarray(series), fs_ecg, min_beats=min_beats)
+
+        if bpm is not None:
+            self._hr_cache = bpm
+            self._hr_missing_since = None
+        else:
+            if getattr(self, '_hr_missing_since', None) is None:
+                self._hr_missing_since = now
+            if now - self._hr_missing_since > update_sec * 2:
+                self._hr_cache = None
+        self._hr_at = now
+        return getattr(self, '_hr_cache', None)
 
 
 class BraceletPage(ChannelGridPage):
@@ -886,11 +914,7 @@ class StatusPage(BasePage):
         self.confirm_selection()
 
     def _delete_session(self) -> None:
-        """删除选中的会话：库文件 + 同目录的 frames/ 照片 + video/ 视频。
-
-        照片和视频不落库，只删 .db 会留下一堆孤儿文件（几万个 jpg 很可能上百 MB），
-        所以这里把它们算进确认框，并一起删除。
-        """
+        """删除当前选中的会话库（连同 -wal / -shm）：双确认，删前把文件名和大小写清楚。"""
         path = self.replay_combo.currentData()
         if not path or not os.path.exists(path):
             self.replay_info.setText('没有可删除的文件')
@@ -898,24 +922,11 @@ class StatusPage(BasePage):
         if self.window_ref.replay is not None:
             self.window_ref.stop_replay()          # 正在回放的库不能删
 
-        # 库 + WAL + 照片 + 视频的总大小
-        db_bytes = 0
-        for suffix in ('', '-wal', '-shm', '-journal'):
-            target = path + suffix
-            if os.path.exists(target):
-                try:
-                    db_bytes += os.path.getsize(target)
-                except OSError:
-                    pass
-        media_total = media.media_bytes(path)
-        media_dirs = media.session_media_dirs(path)
-
+        size = format_size(os.path.getsize(path))
         answer = QMessageBox.question(
             self, '确认删除',
-            '将永久删除这个会话，无法恢复：\n\n{}\n'
-            '会话库：{}\n照片/视频：{}\n\n'
-            '（同目录的 -wal / -shm 一并删除；frames/ 与 video/ 整目录删除）'.format(
-                os.path.basename(path), format_size(db_bytes), format_size(media_total)),
+            '将永久删除这个会话库，无法恢复：\n\n{}\n{}\n\n'
+            '（同目录的 -wal / -shm 一并删除）'.format(os.path.basename(path), size),
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             self.replay_info.setText('已取消删除')
@@ -930,17 +941,8 @@ class StatusPage(BasePage):
                 except OSError as exc:
                     QMessageBox.warning(self, '删除失败', f'{target}\n{exc}')
                     break
-        for folder in media_dirs:
-            shutil.rmtree(folder, ignore_errors=True)
-        # 会话目录空了就一起删掉（data/<姓名>/<任务名_时间>/）
-        try:
-            if not os.listdir(os.path.dirname(path)):
-                os.rmdir(os.path.dirname(path))
-        except OSError:
-            pass
         self._refresh_sessions()
-        self.replay_info.setText('已删除 {} 个文件（含照片/视频）：{}'.format(
-            removed, os.path.basename(path)))
+        self.replay_info.setText('已删除 {} 个文件：{}'.format(removed, os.path.basename(path)))
 
 
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
@@ -966,10 +968,24 @@ class StatusPage(BasePage):
             position, total, fraction = player.progress()
             self.play_cursor.setPos(fraction * max(self._tl_duration, 0.001))
             self.replay_info.setText('正在回放 · 第 {}/{} 包'.format(position + 1, total))
-        elif player is not None:
+        elif player is not None and getattr(player, 'packets', None):
+            # 有包、线程也结束了 -> 真的播完
             self.window_ref.stop_replay()
             self.play_cursor.setPos(max(self._tl_duration, 0.001))
             self.replay_info.setText('回放结束')
+        elif player is not None:
+            # 线程不在跑但这条会话**没有传感器包**（只接了摄像头）。
+            # 这时播放线程是空转立即退出的，画面全靠视频轨自己的时钟。
+            # 原来这里不区分，一律 stop_replay()，结果只接摄像头的会话
+            # 每次 tick 都把视频轨关掉，回放页永远黑屏。
+            track = getattr(self.window_ref, 'video_track', None)
+            if track is not None and getattr(track, 'ok', False):
+                if '视频' not in self.replay_info.text():
+                    self.replay_info.setText('播放视频（这条会话没有传感器数据）')
+            else:
+                self.window_ref.stop_replay()
+                self.play_cursor.setPos(max(self._tl_duration, 0.001))
+                self.replay_info.setText('回放结束')
 
 
 class PlaybackPage(BasePage):
@@ -1031,6 +1047,12 @@ class PlaybackPage(BasePage):
         self._active_source = ''
         self._scalar_hist = {'b_temp': deque(maxlen=900), 'battery': deque(maxlen=900)}
 
+        # 视频回放：mp4 不能像逐帧 JPEG 那样"按帧号直接读文件"，
+        # 得跟着播放进度定时取帧。40ms（25fps）够看出动作，开销也不大。
+        self._video_timer = QTimer(self)
+        self._video_timer.timeout.connect(self._show_video_frame)
+        self._video_timer.start(40)
+
     # ------------------------------------------------------------------
     def on_show(self) -> None:
         sel = getattr(self.window_ref, 'review_selection', None)
@@ -1047,6 +1069,7 @@ class PlaybackPage(BasePage):
             self.play_info.setText('还没有选定片段：请先在第 2 步选文件和时间区间')
             return
         self._build_charts(sel.get('include'))
+        self._video_wall = None            # 重新播放：视频时钟也归零
         try:
             count = self.window_ref.start_replay(
                 sel['path'], self.speed_spin.value(),
@@ -1121,9 +1144,9 @@ class PlaybackPage(BasePage):
         for key, panel in self._charts.items():
             try:
                 if key == 'ecg':
-                    ecg = snapshot['ecg']
+                    ecg = clean_ecg_display(snapshot['ecg'], fs_ecg)
                     panel.set_series('ECG', ecg, fs_ecg, end_time=end_ecg)
-                    panel.set_value(self._fmt_latest(ecg, 0))
+                    panel.set_value(self._fmt_latest(snapshot['ecg'], 0))
                 elif key == 'resp':
                     resp = snapshot['resp']
                     panel.set_series('RESP', resp, RESP_RATE, end_time=end_ecg)
@@ -1259,6 +1282,45 @@ class PlaybackPage(BasePage):
         # 单位由标题右侧的 unit_label 显示，这里只放数字，否则会变成 "98.0% %"
         panel.set_value('{:.1f}'.format(series[-1]))
 
+    def _paint_camera(self, image) -> None:
+        """把一张 BGR 图贴到预览控件上（实时预览和回放共用）。"""
+        rgb = np.ascontiguousarray(image[:, :, ::-1])
+        height, width, _ = rgb.shape
+        qimage = QImage(rgb.data, width, height, 3 * width, QImage.Format_RGB888).copy()
+        self.preview_camera.setPixmap(QPixmap.fromImage(qimage).scaled(
+            max(64, self.preview_camera.width() - 4),
+            max(64, self.preview_camera.height() - 4),
+            Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _show_video_frame(self) -> None:
+        """回放页的定时器：按当前播放时间从 mp4 取一帧。
+
+        新库不存逐帧 JPEG，画面只能从视频出。时间基准用回放线程当前的包时间戳
+        （packets[position][0]），这样心电曲线和视频是同一条时间轴。
+        """
+        window = self.window_ref
+        player = getattr(window, 'replay', None)
+        track = getattr(window, 'video_track', None)
+        if track is None or not getattr(track, 'ok', False):
+            return
+        packets = getattr(player, 'packets', None) if player is not None else None
+        if packets:
+            # 有心电/手环包：用包的时间戳，视频和曲线同一条时间轴
+            pos = min(max(0, int(player.position)), len(packets) - 1)
+            stamp = float(packets[pos][0])
+        else:
+            # 库里只有视频（没接传感器）：用视频自己的时钟放一遍
+            if getattr(self, '_video_wall', None) is None:
+                self._video_wall = time.monotonic()
+            speed = float(getattr(player, 'speed', 1.0) or 1.0) if player is not None else 1.0
+            elapsed = (time.monotonic() - self._video_wall) * speed
+            if elapsed > track.duration():
+                return
+            stamp = track.start + elapsed
+        frame = track.frame_at(stamp)
+        if frame is not None:
+            self._paint_camera(frame)
+
     def _update_camera_preview(self, snapshot: Dict[str, Any]) -> None:
         import cv2
         frame = snapshot.get('camera_frame')
@@ -1267,22 +1329,22 @@ class PlaybackPage(BasePage):
         if not frame:
             return
         jpeg, index, _stamp = frame
+        if not jpeg:
+            # 老库的 camera_frames 里有 jpeg 为空、file 也为空的行（2026-12 之前
+            # 采的那批，图已不落盘只剩索引）。喂空 buffer 给 imdecode 会抛
+            # cv2.error，在 Qt 槽里每帧刷一次 traceback，画面还是一片黑。
+            return
         now = time.time()
         if index == getattr(self, '_camera_index', None) and \
                 now - getattr(self, '_camera_at', 0.0) < 0.15:
             return
-        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        buffer = np.frombuffer(jpeg, np.uint8)
+        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR) if buffer.size else None
         if image is None:
             return
         self._camera_index = index
         self._camera_at = now
-        rgb = np.ascontiguousarray(image[:, :, ::-1])
-        height, width, _ = rgb.shape
-        qimage = QImage(rgb.data, width, height, 3 * width, QImage.Format_RGB888).copy()
-        self.preview_camera.setPixmap(QPixmap.fromImage(qimage).scaled(
-            max(64, self.preview_camera.width() - 4),
-            max(64, self.preview_camera.height() - 4),
-            Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self._paint_camera(image)
 
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
         player = self.window_ref.replay
@@ -1292,128 +1354,72 @@ class PlaybackPage(BasePage):
                 position + 1, total, fraction * 100.0, player.speed))
 
 
+class _CameraScanThread(QThread):
+    """后台枚举摄像头。
+
+    为什么不在界面线程里直接扫：ffmpeg -list_devices 要 0.3~1 秒，兜底探测
+    要逐个打开设备（更慢）。放在界面线程会让点「刷新」时整个窗口卡住。
+    """
+
+    found = pyqtSignal(list)
+
+    def run(self) -> None:                            # noqa: D401 - Qt 线程入口
+        items = []
+        try:
+            from devices.camera_devices import list_cameras
+            items = list_cameras(use_cache=False)
+        except Exception:                             # noqa: BLE001 - 枚举失败就返回空
+            items = []
+        self.found.emit(items)
+
+
+class _SizeProbeThread(QThread):
+    """后台探测某台摄像头支持的分辨率（ffmpeg -list_options，约 0.5~1 秒）。
+
+    写死三档的问题是：设备不支持的那档选了一点反应都没有，ffmpeg 只报
+    "Could not set video options"。按设备真实能力列就不会选错。
+    """
+
+    done = pyqtSignal(list)
+
+    def __init__(self, device: str, parent=None):
+        super().__init__(parent)
+        self.device = device
+
+    def run(self) -> None:                            # noqa: D401 - Qt 线程入口
+        modes = []
+        try:
+            from devices.camera_devices import probe_resolutions
+            modes = probe_resolutions(self.device)
+        except Exception:                             # noqa: BLE001
+            modes = []
+        self.done.emit(modes)
+
+
 class CameraPage(BasePage):
-    """USB 摄像头：实时预览 + 30fps 截帧入库。"""
+    """USB 摄像头：实时预览 + 按配置帧率（默认 15fps）截帧入库。"""
 
     title = '摄像头'
     subtitle = ''
 
-    # 采集设置存这里（JSON）。不写回 config.ini —— configparser 回写会把文件里的
-    # 中文注释全丢掉，这是项目里已经定过的规矩（见 ui/profile.py 的同类说明）。
-    PREFS_FILE = os.path.join(DATA_DIR, 'camera_prefs.json')
-
-    # 采集分辨率固定 640×480，界面上不再提供选择。
-    # 原因（都是实测出来的）：
-    #   * 改分辨率必须重开视频流，DSHOW 下要 3~4 秒，这段画面是断的；
-    #   * 1080p 驱动对 640×480 的 set 请求会忽略，得靠 resize 兜底，容易误判"设置没生效"；
-    #   * 打哈欠检测（若开启）、单帧体积、回放解码都是按 640×480 标定的，换分辨率没有收益。
-    CAPTURE_SIZE = (640, 480)
-
-    # 采集帧率固定 15fps，界面上不再提供选择。
-    # 为什么是 15 而不是 30：照片按「帧数 × 单帧体积」线性占盘，
-    #   30fps / JPEG80 / 640×480 约 3.7 GB/小时，15fps 约 1.85 GB/小时，同时录像再 +0.2 GB/h。
-    # 为什么不是 10：录像按 15fps 写，采集若只有 10fps，每帧都要被复制 1~2 次，画面会顿；
-    # 同频后 1:1 落帧最干净。人脸检测每 0.15 秒取一帧（见 vision/yawn_monitor.py），
-    # 15fps 完全够用。
-    CAPTURE_FPS = 15.0
-
-    def current_config(self) -> Dict[str, Any]:
-        """把界面上的采集设置读成一份配置。
-
-        单独抽出来是给 window 用的：「连接设备」按钮启动摄像头时要拿到用户在
-        这一页选的值，不能再用写死的兜底值 —— 否则两边不一致，看起来就像设置没生效。
-        """
-        width, height = self.CAPTURE_SIZE
-        return {
-            'index': int(self.device_spin.value()),
-            'width': int(width),
-            'height': int(height),
-            'fps': float(self.CAPTURE_FPS),
-            'quality': int(self.quality_spin.value()),
-            'backend': 'dshow',
-        }
-
-    def _load_prefs(self) -> Dict[str, Any]:
-        try:
-            with open(self.PREFS_FILE, encoding='utf-8') as fp:
-                data = json.load(fp)
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
-            return {}
-
-    def _apply_prefs(self) -> None:
-        """启动时把上次的设置回填到控件；没有记录就保持界面默认值。"""
-        prefs = self._load_prefs()
-        if not prefs:
-            return
-        if isinstance(prefs.get('index'), (int, float)):
-            self.device_spin.setValue(float(prefs['index']))
-        # 分辨率与帧率都固定，不再回填（老 prefs 里的 width/height/fps 直接忽略）
-        if isinstance(prefs.get('quality'), (int, float)):
-            self.quality_spin.setValue(float(prefs['quality']))
-
-    def _save_prefs(self, config: Dict[str, Any]) -> None:
-        try:
-            os.makedirs(os.path.dirname(self.PREFS_FILE), exist_ok=True)
-            with open(self.PREFS_FILE, 'w', encoding='utf-8') as fp:
-                # 只存可变项；分辨率/帧率都是固定值，不写进文件免得以后被误读
-                json.dump({key: config[key] for key in ('index', 'quality')},
-                          fp, ensure_ascii=False, indent=2)
-        except OSError as exc:
-            print('[摄像头] 保存采集设置失败：{}'.format(exc), flush=True)
-
-    # ------------------------------------------------------------- 设置即时生效
-    def _on_settings_changed(self, *_args) -> None:
-        """控件值变了：防抖 500ms 再应用。"""
-        self._settings_timer.start(500)
-
-    def _apply_settings_live(self) -> None:
-        """把界面上的设置应用到正在跑的那路采集。
-
-        分两档，因为代价差一个数量级：
-          * **JPEG 质量** —— 只改内存里的参数，下一帧就生效，画面不中断；
-          * **设备号** —— 必须重开视频流（DSHOW 下约 3 秒），期间预览冻结，
-            状态灯显示「正在应用新设置…」。
-        （分辨率固定 640×480、帧率固定 10fps，界面上都已经不能选了。）
-
-        没在采集时只把设置记下来，等点「开始采集」再用。
-        """
-        config = self.current_config()
-        self._save_prefs(config)
-
-        window = self.window_ref
-        service = window.camera_service
-        capture = getattr(service, 'capture', None) if service is not None else None
-        if service is None or not service.running or capture is None:
-            self.db_label.setText('设置已保存，下次开始采集时生效')
-            return
-
-        if capture.quality != config['quality']:
-            capture.set_quality(config['quality'])
-
-        if int(capture.index) == config['index']:
-            return                     # 热改，下一帧就体现，不打断画面
-
-        # 设备号变了：重开视频流。库路径不变，仍写同一个会话库。
-        try:
-            window.stop_camera()
-            db_path = window.start_camera(config)
-        except Exception as exc:                          # noqa: BLE001
-            self.status_pill.setText('重新打开失败')
-            self.db_label.setText(str(exc))
-            return
-        self._set_db_path(db_path)
-        self._starting_at = time.monotonic()
-        self.status_pill.setText('正在应用新设置…')
-
     def build(self) -> None:
+        # 顶部一行：识别读数（哈欠 + 眼动六项）+ 状态胶囊。
+        # 这些原来排在页面底部，把上面整排空着；挪上来后一进页面就能看到数。
+        self._eye_cache: Dict[str, tuple] = {}      # 最近一次有效值（防读数闪）
         tiles = QHBoxLayout()
         tiles.setSpacing(8)
-        self.tile_frames = StatTile('已入库帧', '帧', '0', theme.PALETTE['red'])
-        self.tile_size = StatTile('本次体积', 'MB', '0.0', theme.PALETTE['red'])
-        # 只留采集本身的指标。疲劳/哈欠两张卡已去掉：判定当前是关闭的（见
-        # config.ini 的 [vision] face_only），摆一个恒为 N/A 的数字块只会让人追问。
-        for tile in (self.tile_frames, self.tile_size):
+        self.tile_yawn = StatTile('哈欠次数', '次', '0', theme.PALETTE['red'])
+        self.tile_yawn_prob = StatTile('张口概率', '', '—', theme.PALETTE['text_dim'])
+        self.tile_yawn_prob.setToolTip(
+            '只识别画面中间那一个人：脸中心落在中间 50% 宽度内才计入，\n'
+            '旁边的人（同事、路过的人）不会被当成被试。\n'
+            '宽度可在 config.ini 的 [vision] center_band 调整。')
+        self.tile_pupil = StatTile('瞳孔直径', 'mm', '—', theme.PALETTE['blue'])
+        self.tile_bpm = StatTile('眨眼频率', '次/分', '—', theme.PALETTE['blue'])
+        self.tile_blinks = StatTile('眨眼次数', '次', '0', theme.PALETTE['red'])
+        self.tile_open = StatTile('眼睑开合', '', '—', theme.PALETTE['blue'])
+        for tile in (self.tile_yawn, self.tile_yawn_prob, self.tile_pupil,
+                     self.tile_bpm, self.tile_blinks, self.tile_open):
             tiles.addWidget(tile, 1)
         self.status_pill = pill('未开始', theme.PALETTE['text_dim'], '#F0F0F0', '#B0B0B0')
         tiles.addWidget(self.status_pill, 0)
@@ -1425,7 +1431,9 @@ class CameraPage(BasePage):
         preview_card = Card('实时预览')
         self.preview = QLabel('摄像头未启动')
         self.preview.setAlignment(Qt.AlignCenter)
-        self.preview.setMinimumHeight(420)
+        # 原来 420：加上下面的指标条和状态行，在 1080p 屏（150% 缩放）下
+        # 总高度超过内容区，指标条被底部工具栏压住看不见。改小让布局能收。
+        self.preview.setMinimumHeight(240)
         self.preview.setStyleSheet('background-color: #101010; color: #C8C8C8;'
                                    f' border: 1px solid #808080; font-size: {theme.pt(theme.FS_NAV)};')
         preview_card.add(self.preview, 1)
@@ -1434,44 +1442,88 @@ class CameraPage(BasePage):
         body.addWidget(preview_card, 3)
 
         settings = Card('采集设置')
-        settings.setFixedWidth(theme.scaled(300))
+        # 340 而不是 300：标签定为 84 之后，摄像头下拉只剩不到 150px，
+        # 设备名会被截成「0 · Integratec」
+        settings.setFixedWidth(theme.scaled(370))
 
         def field_row(text: str) -> QHBoxLayout:
-            """一行「标签 + 控件」。标签定宽，保证四个输入框左边缘对齐。"""
+            """一行「标签 + 控件」。标签定宽，保证四个输入框左边缘对齐。
+
+            84 而不是 74：「JPEG 质量」中英混排在 74 里会被截成「JPEG 质」。
+            """
             layout = QHBoxLayout()
             name = label(text, 'Dim')
-            name.setFixedWidth(theme.scaled(74))
+            name.setFixedWidth(theme.scaled(84))
             layout.addWidget(name)
             return layout
 
-        row = field_row('设备号')
-        self.device_spin = QDoubleSpinBox()
-        self.device_spin.setDecimals(0)
-        self.device_spin.setRange(0, 9)
-        self.device_spin.setValue(0)
-        self.device_spin.setFixedWidth(70)
-        row.addWidget(self.device_spin)
-        row.addStretch(1)
+        row = field_row('摄像头')
+        cam_cfg = getattr(self.window_ref, 'cfg', None)
+        self.device_combo = QComboBox()
+        self.device_combo.setToolTip(
+            '列出本机所有 USB/UVC 摄像头（DirectShow）。\n'
+            '换设备后点「开始采集」生效；选择会记在 data/camera_prefs.json，\n'
+            '下次打开自动选回同一台（插拔后序号变了也能按名字认出来）。')
+        self.device_combo.currentIndexChanged.connect(self._on_device_changed)
+        row.addWidget(self.device_combo, 1)
+        self.scan_button = QPushButton('刷新')
+        self.scan_button.setFixedWidth(theme.scaled(52))
+        self.scan_button.setToolTip('重新扫描本机摄像头（插拔后点这里）')
+        self.scan_button.clicked.connect(lambda: self._start_scan(manual=True))
+        row.addWidget(self.scan_button)
         settings.add_layout(row)
 
-        # 分辨率不可调：换分辨率要重开视频流（3~4 秒画面中断），
-        # 而且下游（人脸检测、单帧体积、回放）都是按这个尺寸定的。这里只做展示。
-        size_row = field_row('分辨率')
-        size_row.addWidget(label('{}×{}'.format(*self.CAPTURE_SIZE), 'Dim'))
-        size_row.addStretch(1)
-        settings.add_layout(size_row)
+        # 设备名单独一行显示：combo 只有 180px，长名字会被截断
+        self.device_hint = mono('正在扫描…')
+        self.device_hint.setWordWrap(True)
+        settings.add(self.device_hint)
 
-        # 帧率不可调：15fps 是存储体积与录像流畅度的折中（约 1.4 GB/小时）。
-        fps_row = field_row('目标帧率')
-        fps_row.addWidget(label('{:.0f} fps'.format(self.CAPTURE_FPS), 'Dim'))
-        fps_row.addStretch(1)
-        settings.add_layout(fps_row)
+        # 先用「上次选的 / config 的」序号占位，扫描结果回来再按名字对齐
+        self._camera_items: List[Dict[str, Any]] = []
+        self._scan_thread: Optional[_CameraScanThread] = None
+        self._open_at = 0.0
+        self._open_deadline = 0.0
+        _want = self.window_ref.camera_index_choice
+        if _want is None:
+            _want = getattr(cam_cfg, 'camera_index', 0)
+        self.device_combo.blockSignals(True)
+        self.device_combo.addItem('{} · 正在扫描…'.format(int(_want or 0)),
+                                  int(_want or 0))
+        self.device_combo.blockSignals(False)
+        QTimer.singleShot(120, self._start_scan)      # 页面建好后再扫，不拖慢启动
+
+        row2 = field_row('分辨率')
+        self.size_combo = QComboBox()
+        self.size_combo.setToolTip('这台摄像头实际支持的分辨率（自动探测）')
+        self._size_thread: Optional[_SizeProbeThread] = None
+        self._size_modes: List[Dict[str, Any]] = []
+        # 先用常用档位占位，设备扫描完再按它的真实能力重填
+        _fallback = ((640, 480), (1280, 720), (1920, 1080))
+        for w, h in _fallback:
+            self.size_combo.addItem('{}×{}'.format(w, h), (w, h))
+        want = (int(getattr(cam_cfg, 'camera_width', 1280) or 1280),
+                int(getattr(cam_cfg, 'camera_height', 720) or 720))
+        index = next((i for i, size in enumerate(_fallback) if size == want), 0)
+        self.size_combo.setCurrentIndex(index)
+        self.size_combo.currentIndexChanged.connect(lambda _i: self._schedule_restart())
+        row2.addWidget(self.size_combo, 1)
+        settings.add_layout(row2)
+
+        row3 = field_row('目标帧率')
+        self.fps_spin = QDoubleSpinBox()
+        self.fps_spin.setRange(1.0, 60.0)
+        # 默认 15fps：哈欠检测只有 6~7Hz，帧率主要影响库里 JPEG 的体积
+        self.fps_spin.setValue(float(getattr(cam_cfg, 'camera_fps', 30.0) or 30.0))
+        self.fps_spin.setFixedWidth(80)
+        row3.addWidget(self.fps_spin)
+        row3.addWidget(label('fps', 'Dim'))
+        row3.addStretch(1)
+        settings.add_layout(row3)
 
         row4 = field_row('JPEG 质量')
         self.quality_spin = QDoubleSpinBox()
         self.quality_spin.setRange(30, 100)
-        self.quality_spin.setDecimals(0)      # 质量是整数档，别显示 80.00
-        self.quality_spin.setValue(80)
+        self.quality_spin.setValue(float(getattr(cam_cfg, 'camera_quality', 80) or 80))
         self.quality_spin.setFixedWidth(80)
         row4.addWidget(self.quality_spin)
         row4.addStretch(1)
@@ -1487,29 +1539,170 @@ class CameraPage(BasePage):
         buttons.addWidget(open_dir)
         settings.add_layout(buttons)
 
-        # 人脸检测不给开关：只要开始采集就自动检测并画框（是否启用由
-        # config.ini 的 [vision] enabled 决定，模型在采集启动后才加载）。
-        settings.body.addStretch(1)      # 设置项靠上，库路径留在底部，不被均匀拉开
+        # 识别读数统一放到预览下方的指标条里（见 build 末尾），
+        # 采集设置卡只留参数与按钮，避免右侧 300px 里堆十几行文字。
+        settings.body.addStretch(1)
         self.db_label = mono('未开始')
-        self.db_label.setWordWrap(True)
+        self.db_label.setWordWrap(False)      # 一行，超出用省略号（完整路径在 tooltip）
         settings.add(self.db_label)
         body.addWidget(settings, 1)
         self.content.addLayout(body, 1)
 
+        # 读数已在页面顶部那排（见 build 开头），这里只留一行运行状态
+        self.eye_hint = mono('开始采集后自动运行')
+        self.eye_hint.setWordWrap(False)
+        self.content.addWidget(self.eye_hint)
+
         self.preview_timer = QTimer(self)
         self.preview_timer.timeout.connect(self._refresh_preview)
         self.preview_timer.start(33)                  # 约 30fps 刷新预览
-        self._apply_prefs()                           # 回填上次的采集设置
-        self._starting_at = 0.0                       # 正在等首帧的起始时刻
 
-        # 设置改完立即生效：四个控件变更后防抖 500ms 再应用，拖动数字框时不会
-        # 连续重启视频流。注意必须排在上面 _apply_prefs() 之后 —— 否则回填设置
-        # 本身就会触发一次"应用"。
-        self._settings_timer = QTimer(self)
-        self._settings_timer.setSingleShot(True)
-        self._settings_timer.timeout.connect(self._apply_settings_live)
-        self.device_spin.valueChanged.connect(self._on_settings_changed)
-        self.quality_spin.valueChanged.connect(self._on_settings_changed)
+    # ------------------------------------------------------------- 设备枚举
+    def _start_scan(self, manual: bool = False) -> None:
+        """后台扫一遍本机摄像头，结果回主线程填下拉框。"""
+        if self._scan_thread is not None and self._scan_thread.isRunning():
+            return
+        if manual:
+            self.device_hint.setText('正在重新扫描…')
+        self.scan_button.setEnabled(False)
+        self._scan_thread = _CameraScanThread(self)
+        self._scan_thread.found.connect(self._on_scan_done)
+        self._scan_thread.start()
+
+    def _on_scan_done(self, items: List[Dict[str, Any]]) -> None:
+        from devices.camera_devices import display_name, resolve_index
+
+        self.scan_button.setEnabled(True)
+        self._camera_items = list(items or [])
+        if not self._camera_items:
+            self.device_hint.setText(
+                '没扫到摄像头：检查 USB 是否插好、是否被别的程序（相机 App / 会议软件）占着，'
+                '或点「刷新」再试。')
+            return
+
+        window = self.window_ref
+        want_name = getattr(window, 'camera_name_choice', '')
+        want_index = getattr(window, 'camera_index_choice', None)
+        if want_index is None:
+            want_index = getattr(getattr(window, 'cfg', None), 'camera_index', 0)
+        pick = resolve_index(self._camera_items, want_index, want_name)
+        # 提示怎么认出这一台的：插拔后序号会漂，但名字不会
+        by_name = None
+        if want_name:
+            by_name = next((int(item['index']) for item in self._camera_items
+                            if str(item.get('name') or '') == want_name), None)
+        if by_name is not None and want_index is not None and by_name != int(want_index):
+            hint = '已按名字找回「{}」，序号 {} → {}'.format(want_name, want_index, by_name)
+        elif by_name is None and want_name and pick != int(want_index or 0):
+            hint = '上次那台「{}」不在线，改为 index {}'.format(want_name, pick)
+        else:
+            hint = '共 {} 台可选'.format(len(self._camera_items))
+
+        self.device_combo.blockSignals(True)
+        self.device_combo.clear()
+        for item in self._camera_items:
+            # 下拉里只放设备名，不带「0 · 」前缀：设置卡固定宽，带序号时
+            # "0 · Integrated Camera" 会被省略号截成 "0 · Integrated Camer"。
+            # 序号放到 data 和 tooltip 里，排查时照样能看到。
+            full = display_name(item)
+            name = str(item.get('name') or '').strip() or full
+            self.device_combo.addItem(name, int(item['index']))
+            self.device_combo.setItemData(self.device_combo.count() - 1, full,
+                                          Qt.ToolTipRole)
+        row = next((i for i, item in enumerate(self._camera_items)
+                    if int(item['index']) == pick), 0)
+        self.device_combo.setCurrentIndex(row)
+        self.device_combo.blockSignals(False)
+        self.device_hint.setText(hint)
+        # 让「设备准备页 / 重启采集」也用这一台（quiet：别把上面这条提示冲掉）
+        self._on_device_changed(row, quiet=True)
+        self._probe_sizes()
+
+    # ------------------------------------------------------------- 分辨率探测
+    def _probe_sizes(self) -> None:
+        """问所选这台摄像头支持哪些分辨率（后台线程，失败就保留固定档位）。"""
+        index = self._selected_index()
+        name = ''
+        for item in self._camera_items:
+            if int(item['index']) == index:
+                name = str(item.get('name') or '')
+                break
+        if not name:
+            return                       # 只探到序号、拿不到名字，无从探测
+        if self._size_thread is not None and self._size_thread.isRunning():
+            return
+        self._size_thread = _SizeProbeThread(name, self)
+        self._size_thread.done.connect(self._on_sizes)
+        self._size_thread.start()
+
+    def _on_sizes(self, modes: List[Dict[str, Any]]) -> None:
+        if not modes:
+            return                       # 探测失败保持原样，不打扰用户
+        from devices.camera_devices import pick_display_modes
+        want = tuple(self.size_combo.currentData() or (640, 480))
+        # 只列"最高档 + 标准档 + 当前档"：内置摄像头原来会填 8 条
+        # （1280×720/960×540/848×480/640×480/640×360/352×288/320×240/320×180），
+        # 采集页不需要设备能力清单。当前档一律保留，不能因为探测到 720p
+        # 就把默认的 640×480 顶掉（那是为了控制图片体积刻意选的）。
+        display = pick_display_modes(modes, keep=want)
+        self._size_modes = list(display)
+        self.size_combo.blockSignals(True)
+        self.size_combo.clear()
+        for mode in display:
+            w, h = int(mode['width']), int(mode['height'])
+            fps = float(mode.get('fps') or 0)
+            # 只显示分辨率，不带 @fps：那个 fps 是驱动 -list_options 声明的，
+            # 实测不准（某 USB 摄像头声明 720p@15，ffmpeg 实际跑 29.6）。
+            # 采集通道换成 ffmpeg 后，真实帧率在日志和状态行里看。
+            text = '{}×{}'.format(w, h)
+            if (w, h) == (int(display[0]['width']), int(display[0]['height'])) and len(display) > 1:
+                text += '（最高）'
+            self.size_combo.addItem(text, (w, h))
+        index = self.size_combo.findData(want)
+        if index < 0:
+            # 当前档这台设备确实不支持：选面积最接近的，而不是跳到最高或最低
+            target = int(want[0]) * int(want[1])
+            index = min(range(len(display)),
+                        key=lambda i: abs(int(display[i]['width'])
+                                          * int(display[i]['height']) - target))
+        self.size_combo.setCurrentIndex(index)
+        self.size_combo.blockSignals(False)
+        self.size_combo.setToolTip(
+            '这台摄像头支持 %d 档，下拉只列常用的：\n%s\n\n'
+            '注：档位来自驱动的能力声明，实际帧率以采集日志为准\n'
+            '（驱动常把帧率报低，采集走 ffmpeg 时能跑满）。' % (
+                len(modes), ' / '.join('{}×{}'.format(m['width'], m['height']) for m in modes)))
+
+    def _on_device_changed(self, row: int, quiet: bool = False) -> None:
+        index = self._selected_index()
+        name = ''
+        if 0 <= row < len(getattr(self, '_camera_items', [])):
+            name = str(self._camera_items[row].get('name') or '')
+        window = self.window_ref
+        window.camera_index_choice = index
+        window.camera_name_choice = name
+        try:
+            from devices.camera_devices import save_choice
+            save_choice(index, name)
+        except Exception:                             # noqa: BLE001 - 记不住也不影响采集
+            pass
+        hint = getattr(self, 'device_hint', None)
+        if hint is not None and not quiet and name:
+            hint.setText('当前：{}（index {}）'.format(name, index))
+        if not quiet:
+            self._probe_sizes()           # 换了设备：分辨率候选跟着换
+            self._schedule_restart()      # 正在采集就自动用新设备重开
+
+    def _selected_index(self) -> int:
+        """下拉框当前选中的 index；还没扫到时用占位项的值。"""
+        data = self.device_combo.currentData() if hasattr(self, 'device_combo') else None
+        if data is None:
+            window = self.window_ref
+            fallback = getattr(window, 'camera_index_choice', None)
+            if fallback is None:
+                fallback = getattr(getattr(window, 'cfg', None), 'camera_index', 0)
+            return int(fallback or 0)
+        return int(data)
 
     # ------------------------------------------------------------- 控制
     def _toggle(self) -> None:
@@ -1521,29 +1714,182 @@ class CameraPage(BasePage):
             self.start_button.setStyle(self.start_button.style())
             self.status_pill.setText('已停止')
             return
-        config = self.current_config()
-        self._save_prefs(config)
+        self._start_camera()
+
+    def _start_camera(self) -> None:
+        """按界面上的参数启动采集（首帧没到之前显示「正在打开」）。"""
+        window = self.window_ref
+        width, height = self.size_combo.currentData()
+        index = self._selected_index()
+        # 后端跟着枚举结果走：只注册了 Media Foundation 的设备用 DSHOW 会打不开
+        try:
+            from devices.camera_devices import backend_of
+            backend = backend_of(self._camera_items, index)
+        except Exception:                             # noqa: BLE001
+            backend = 'dshow'
+        # 以 default_camera_config 为底（它带 save_frames / save_video /
+        # camera 标识），再用界面上选的覆盖。之前这里只手拼了 5 个键，
+        # 结果 config.ini 里 save_frames=false 被丢掉，图片照存。
+        config = dict(window.default_camera_config())
+        config.update({
+            'index': index,
+            'width': width,
+            'height': height,
+            'fps': float(self.fps_spin.value()),
+            'quality': int(self.quality_spin.value()),
+            'backend': backend,
+        })
+        # 4K 那台首帧要 6 秒左右（实测），期间 latest_frame 一直是 None。
+        # 先给一个"正在打开"，等第一帧到了再换「采集中」，否则用户以为没反应。
+        self._open_at = time.monotonic()
+        self._open_deadline = self._open_at + 20.0
+        self.status_pill.setText('正在打开…')
+        self.frame_label.setText('正在打开摄像头（4K 设备首帧约 5~8 秒）…')
         try:
             db_path = window.start_camera(config)
         except Exception as exc:                      # noqa: BLE001
             self.status_pill.setText('启动失败')
             self.db_label.setText(str(exc))
+            self.frame_label.setText('启动失败：{}'.format(exc))
             return
-        self._set_db_path(db_path)
+        # 只显示录像目录这一行；索引库路径对现场没用（库在 data/ 下，
+        # 「打开数据库目录」按钮能直达），原来三行路径把设置卡撑满了。
+        video = ''
+        try:
+            video = window.camera_service.stats().get('video_path') or ''
+        except Exception:                             # noqa: BLE001
+            pass
+        if video:
+            self.db_label.setText('录像  ' + os.path.basename(os.path.dirname(video)))
+            self.db_label.setToolTip(video)
+        else:
+            self.db_label.setText('录像  （未开启）')
+            self.db_label.setToolTip('')
         self.start_button.setText('停止采集')
         self.start_button.setObjectName('Danger')
         self.start_button.setStyle(self.start_button.style())
-        # 打开摄像头不是瞬间完成的：DSHOW 下 set(HEIGHT) 要重建视频流（约 1.5 秒），
-        # 加上 VideoCapture 初始化，首帧通常在 1.5~3.5 秒后才到。这段时间界面必须
-        # 明确说"在打开"，否则用户会以为点了没反应、设置没生效。
-        self._starting_at = time.monotonic()
-        self.status_pill.setText('正在打开摄像头…')
+
+    def _restart_camera(self) -> None:
+        """运行中换了设备/分辨率：停掉再按新参数起来。
+
+        DShow 是独占的，没法在跑着的时候把设备换掉；但让用户「先点停止、
+        再点开始」太容易以为下拉没用（现场就是这么误会的）。这里自动重启。
+        """
+        window = self.window_ref
+        if window.camera_service is None or not window.camera_service.running:
+            return
+        self.status_pill.setText('切换设备…')
+        window.stop_camera()
+        self._start_camera()
+
+    def _schedule_restart(self) -> None:
+        """下拉换一项就重启一次太频繁，等 600ms 没再动再执行。"""
+        window = self.window_ref
+        if window.camera_service is None or not window.camera_service.running:
+            return
+        timer = getattr(self, '_restart_timer', None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._restart_camera)
+            self._restart_timer = timer
+        timer.start(600)
+
+    def _on_yawn_toggled(self, checked: bool) -> None:
+        """保留给内部/脚本调用；界面上已经没有这个开关了。
+
+        摄像头一起来就自动跑哈欠和眼动（用户要求去掉两处勾选框），
+        统一由 MonitorWindow.start_camera() 拉起。
+        """
+        window = self.window_ref
+        window.yawn_wanted = bool(checked)      # 记住用户意图，重启采集时沿用
+        if not checked:
+            window.set_yawn_enabled(False)
+            return
+        if window.camera_service is None or not window.camera_service.running:
+            return
+        window.set_yawn_enabled(True)
 
     def _open_dir(self) -> None:
         try:
             os.startfile('data')
         except Exception:                             # noqa: BLE001
             pass
+
+    def _on_eye_toggled(self, checked: bool) -> None:
+        """保留给内部调用；界面上不再有开关（采集一开始就自动跑）。"""
+        window = self.window_ref
+        if not checked:
+            window.set_eye_enabled(False)
+            for tile in (self.tile_pupil, self.tile_bpm, self.tile_blinks,
+                         self.tile_open):
+                tile.set_value('—', accent=theme.PALETTE['text_dim'])
+            self.eye_hint.setText('眼动 · 已停用')
+            return
+        if window.camera_service is None or not window.camera_service.running:
+            self.eye_hint.setText('眼动 · 开始采集后自动运行')
+            return
+        window.set_eye_enabled(True)
+
+    def _refresh_eye(self) -> None:
+        """把眼动线程的快照刷到指标块上。由预览定时器节流调用。"""
+        window = self.window_ref
+        worker = getattr(window, 'eye_worker', None)
+        # 快照由线程自己写、这里只读。不要读 window.eye_state —— 那是"是否启用"
+        # 的占位对象，永远停在初始值（之前踩过，界面一直显示 "--"）。
+        state = worker.snapshot() if worker is not None else None
+        if state is None or not (state.running or state.loading):
+            return
+        import math
+
+        def keep(cur, key, pattern, hold=1.0):
+            """当前帧没测到时，沿用最近 1 秒内的有效值，避免读数一直闪。
+
+            瞳孔在闭眼/微动时会短暂测不到（正常现象），直接显示 "--" 会让
+            数字一秒跳好几次，看不出趋势。
+            """
+            if isinstance(cur, float) and math.isfinite(cur):
+                self._eye_cache[key] = (cur, time.time())
+                return pattern % cur
+            hit = self._eye_cache.get(key)
+            if hit and time.time() - hit[1] <= hold:
+                return pattern % hit[0]
+            return '—'
+
+        dim = theme.PALETTE['text_dim']
+        blue = theme.PALETTE['blue']
+        self.tile_pupil.set_value(keep(state.pupil_mm, 'pupil', '%.2f'),
+                                  accent=blue if math.isfinite(state.pupil_mm) else dim)
+        self.tile_bpm.set_value(keep(state.bpm, 'bpm', '%.1f'),
+                                accent=blue if math.isfinite(state.bpm) else dim)
+        self.tile_blinks.set_value(str(state.blinks), accent=theme.PALETTE['red'])
+        self.tile_open.set_value(keep(state.open_ratio, 'open', '%.2f'),
+                                 accent=blue if math.isfinite(state.open_ratio) else dim)
+
+        if state.error:
+            self.eye_hint.setText('眼动 · ' + state.error[:70])
+            return
+        if state.loading:
+            self.eye_hint.setText('眼动 · 模型加载中…')
+            return
+        if not state.face_ok:
+            self.eye_hint.setText('眼动 · 画面里没检测到人脸（或已离开）')
+            return
+        if not math.isfinite(state.pupil_mm):
+            # 有脸但测不到瞳孔：绝大多数是分辨率不够，虹膜太小
+            width = int(getattr(window, 'camera_config', {}).get('width', 0) or 0)
+            if width and width < 1280:
+                self.eye_hint.setText(
+                    '眼动 · 当前 %d×%d 分辨率不够，改成 1280×720 才能测瞳孔'
+                    % (width, int(window.camera_config.get('height', 0) or 0)))
+            else:
+                self.eye_hint.setText('眼动 · 测不到瞳孔：正对镜头、别低头，或光线太暗')
+            return
+        provider = (state.provider or '推理中').replace('ExecutionProvider', '')
+        self.eye_hint.setText('眼动 · {} · {:.1f} fps · {:.0f} ms'.format(
+            provider, state.fps, state.last_ms))
+        self.eye_hint.setToolTip('眼动分析：瞳孔直径、眨眼频率、眼睑开合\n'
+                                 '后端 {} · 数据写入会话库 eye_data 表'.format(state.provider))
 
     # ------------------------------------------------------------- 刷新
     def _refresh_preview(self) -> None:
@@ -1555,16 +1901,8 @@ class CameraPage(BasePage):
             return
         latest = service.latest_frame()
         if latest is None:
-            # 首帧还没到：正常情况下 1.5~3.5 秒（set(HEIGHT) 要重建视频流），
-            # 超过 15 秒基本就是被别的程序占着摄像头，给个明确的说法。
-            if self._starting_at and time.monotonic() - self._starting_at > 15.0:
-                self.status_pill.setText('打开超时')
-                self.frame_label.setText('15 秒内没画面：确认摄像头没被相机/会议软件占用后重试')
-                self._starting_at = 0.0
+            self._show_opening(service)
             return
-        if self._starting_at:
-            self.status_pill.setText('采集中')
-            self._starting_at = 0.0
         jpeg, index, stamp = latest
         frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
@@ -1577,36 +1915,45 @@ class CameraPage(BasePage):
         self.preview.setPixmap(QPixmap.fromImage(image).scaled(
             max(64, self.preview.width() - 4), max(64, self.preview.height() - 4),
             Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        self.frame_label.setText(self._frame_text(service, index, stamp, width, height))
+        self.frame_label.setText('帧 #{:<7d}  {}  {}×{}'.format(index, stamp, width, height))
 
-    @staticmethod
-    def _frame_text(service, index: int, stamp: str, width: int, height: int) -> str:
-        """预览下方那行状态：帧号 / 时间 / 编码尺寸，并标出摄像头真实输出尺寸。
+        # 眼动指标：预览是 33ms 一次，指标 5Hz 足够（瞳孔是慢变量）
+        now = time.time()
+        if now - getattr(self, '_eye_last_ui', 0.0) >= 0.2:
+            self._eye_last_ui = now
+            self._refresh_eye()
 
-        当 cap.set() 被驱动忽略时，画面是低分辨率放大出来的，而编码尺寸仍然是
-        目标值 —— 两个数字都摆出来，才看得出「设置到底生效没有」。
+    def _show_opening(self, service) -> None:
+        """还没拿到第一帧：说清楚是在打开、超时了、还是直接失败。
+
+        4K 那台在 DSHOW 下首帧要 6 秒左右，之前界面一直停在「采集中」+ 黑屏，
+        看起来就是"选了设备没反应"。这里按耗时和采集线程给的错误分开报。
         """
-        text = '帧 #{:<7d}  {}  {}×{}'.format(index, stamp, width, height)
-        capture = getattr(service, 'capture', None)
-        quality = getattr(capture, 'quality', None)
-        if quality:
-            # 质量可以在运行时热改（不重开流），把当前生效值显示出来，
-            # 否则用户改完质量条看不到任何反馈。
-            text += '  Q{}'.format(int(quality))
-        native = getattr(capture, 'native_resolution', None)
-        if native:
-            nw, nh = int(native[0]), int(native[1])
-            if (nw, nh) != (width, height):
-                action = '放大' if nw * nh < width * height else '缩小'
-                text += ' ｜ 摄像头实采 {}×{}（已{}）'.format(nw, nh, action)
-        return text
+        stats = {}
+        try:
+            stats = service.capture.stats()
+        except Exception:                             # noqa: BLE001
+            pass
+        error = str(stats.get('error') or '')
+        waited = time.monotonic() - float(getattr(self, '_open_at', time.monotonic()))
+        if error:
+            self.status_pill.setText('打开失败')
+            self.frame_label.setText('打开失败：{}（可换一台设备再试）'.format(error))
+            return
+        deadline = float(getattr(self, '_open_deadline', 0.0) or 0.0)
+        if deadline and time.monotonic() > deadline:
+            self.status_pill.setText('无画面')
+            self.frame_label.setText(
+                '等了 {:.0f} 秒仍没有画面：确认这台摄像头没被别的程序占着，'
+                '或换一台设备试试'.format(waited))
+            return
+        self.status_pill.setText('正在打开…')
+        self.frame_label.setText(
+            '正在打开摄像头（index {}，已等 {:.0f} 秒；4K 设备首帧约 5~8 秒）…'.format(
+                self._selected_index(), waited))
 
     def _draw_faces(self, frame) -> None:
-        """把推理线程给的人脸框叠到画面上。
-
-        只框脸模式（face_only）统一画绿色框、不标数字 —— 没有张嘴概率可标；
-        完整模式下张嘴标红、闭合标绿。
-        """
+        """把推理线程给的人脸框叠到画面上：张嘴标红、闭合标绿。"""
         import cv2
 
         state = self.window_ref.yawn_state
@@ -1615,45 +1962,45 @@ class CameraPage(BasePage):
         snapshot = state.snapshot()
         if not snapshot.faces:
             return
-        if snapshot.face_only:
-            for x1, y1, x2, y2, _prob in snapshot.faces:
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 200, 80), 2)
-            return
         threshold = snapshot.threshold or 0.5
         for face in snapshot.faces:
             x1, y1, x2, y2, prob = face
+            if prob < 0:
+                # -1 = 有脸但嘴拍不到（低头/侧脸/太远）。不打印负概率，
+                # 用橙色框 + HIDDEN 标明"这一帧没有判据"。英文避免 cv2 中文乱码。
+                color = (0, 165, 255)                                    # BGR 橙
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(frame, 'HIDDEN', (x1 + 4, max(14, y1 - 6)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2, cv2.LINE_AA)
+                continue
             color = (0, 0, 235) if prob >= threshold else (0, 200, 80)   # BGR
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             # 概率是纯数字，用 cv2 画不会遇到中文乱码；状态文案由指标块显示
             cv2.putText(frame, '{:.2f}'.format(prob), (x1 + 4, max(14, y1 - 6)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
 
-    def _set_db_path(self, path: str) -> None:
-        """库路径只显示末尾两段，完整路径挂到 tooltip。
-
-        右侧设置栏只有 300px 宽，1.25 倍字号下全路径必然被截断成
-        `F:\\hcpsproject\\PyCharmMiscProject\\AAAwindows_` 这种没用的半截。
-        """
-        parts = [part for part in str(path).split(os.sep) if part]
-        tail = os.sep.join(parts[-2:]) if len(parts) >= 2 else str(path)
-        self.db_label.setText('库：…' + os.sep + tail if len(parts) > 2 else '库：' + tail)
-        self.db_label.setToolTip(str(path))
-
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
+        self._refresh_yawn_tiles()
         service = self.window_ref.camera_service
         if service is None:
             return
         stats = service.stats()
-        self._set_db_path(stats['db_path'])
-        self.tile_frames.set_value(str(stats['written']))
-        # 体积 = 会话库 + 照片 + 视频；照片不再进库，只看 db_size 会显示成 0.0
-        self.tile_size.set_value(f'{stats.get("total_bytes", stats["db_size"]) / 1024 / 1024:.1f}')
+        # 设置卡里只留一行录像（索引库路径对现场没用，「打开数据库目录」能直达）。
+        # 完整路径放 tooltip，避免 300px 宽里折成三行。
+        video = stats.get('video_path') or ''
+        if video:
+            self.db_label.setText('录像  ' + os.path.basename(os.path.dirname(video)))
+            self.db_label.setToolTip(video)
+        else:
+            self.db_label.setText('录像  （未开启）')
+            self.db_label.setToolTip('')
         if stats.get('error'):
             self.status_pill.setText(stats['error'])
-        elif stats.get('video_error'):
-            self.status_pill.setText('录像失败：' + str(stats['video_error']))
-        elif service.running:
-            self.status_pill.setText(f'采集中 {stats["frames"]} 帧')
+        elif service.running and stats['frames'] > 0:
+            # frames == 0 时别抢 pill：首帧还没到，_refresh_preview 会显示
+            # 「正在打开…（已等 N 秒）」/「无画面」，这里覆盖会来回闪
+            # 不显示帧数：现场只看"在不在采"，具体帧数在预览下方那行
+            self.status_pill.setText('采集中')
         # 按钮状态跟实际采集状态同步（由「设备准备」启动时也能看到"停止采集"）
         running = service.running
         want_text = '停止采集' if running else '开始采集'
@@ -1663,27 +2010,102 @@ class CameraPage(BasePage):
             self.start_button.setObjectName(want_name)
             self.start_button.setStyle(self.start_button.style())
 
+    def _refresh_yawn_tiles(self) -> None:
+        """把推理线程的快照刷到两个指标块与提示行上。"""
+        state = self.window_ref.yawn_state
+        if state is None:
+            return
+        snapshot = state.snapshot()
+
+        colors = {
+            'no_face': theme.PALETTE['text_dim'],
+            'normal': theme.PALETTE['green'],
+            'open': theme.PALETTE['amber'],
+            'yawning': theme.PALETTE['red'],
+            # 低头：人还在、但嘴拍不到，用橙色区别于"未检测到人脸"的灰
+            'mouth_hidden': theme.PALETTE['amber'],
+        }
+        fatigue_colors = {
+            'normal': theme.PALETTE['green'],
+            'mild': theme.PALETTE['amber'],
+            'severe': theme.PALETTE['red'],
+        }
+
+        if snapshot.error:
+            self.tile_yawn_prob.set_value('—', note=snapshot.error[:48],
+                                          accent=theme.PALETTE['red'])
+            return
+
+        if snapshot.loading:
+            self.tile_yawn_prob.set_value('—', note='模型加载中…',
+                                          accent=theme.PALETTE['text_dim'])
+            return
+
+        if not snapshot.running:
+            self.tile_yawn_prob.set_value('—', note='未运行',
+                                          accent=theme.PALETTE['text_dim'])
+            return
+
+        self.tile_yawn.set_value(str(snapshot.yawn_count),
+                                 accent=fatigue_colors.get(snapshot.fatigue,
+                                                           theme.PALETTE['red']))
+        # 注释里不写 fps/ms（用户要求）：这两项是检测开销，现场看数值就够，
+        # 有需要悬停看。注释只留"为什么这一格没有数"这类信息。
+        parts = []
+        if snapshot.state == 'mouth_hidden':
+            # 这一帧没有张口概率，别显示 -1.00 / 0.00 误导人
+            prob_text = '—'
+            parts.append('嘴不可见')
+            if snapshot.gate_reason and snapshot.gate_reason != 'low_conf':
+                parts.append(str(snapshot.gate_reason))
+        else:
+            prob_text = '{:.2f}'.format(snapshot.prob)
+        if snapshot.hidden_ratio >= 0.01:
+            parts.append('低头 {:.0f}%'.format(snapshot.hidden_ratio * 100))
+        if snapshot.state == 'no_face':
+            parts.append('无人脸')
+        detail = ' · '.join(parts)
+        # 指标块只有 ~140px 宽，注释要短；模型名/后端/帧率/耗时放 tooltip
+        self.tile_yawn_prob.setToolTip(
+            '打哈欠检测 · 后端 {} · {:.1f} fps · {:.0f} ms\n'
+            '只识别画面中间那一个人；阈值与时长在 config.ini 的 [vision] 段'.format(
+                snapshot.backend or '推理中', snapshot.fps, snapshot.latency_ms))
+        self.tile_yawn_prob.set_value(
+            prob_text, note=detail,
+            accent=colors.get(snapshot.state, theme.PALETTE['text_dim']))
+
 
 class MonitorWindow(QMainWindow):
     """主窗口。"""
 
     def __init__(self, buffers: LiveBuffers, session_info: Optional[Dict[str, Any]] = None,
                  writer=None, status: Optional[DeviceStatus] = None,
-                 ble_start=None, ble_stop=None, eye_service=None, config=None):
+                 ble_start=None, ble_stop=None, config=None):
         super().__init__()
         self.buffers = buffers
         self.session_info = session_info or {}
         self.writer = writer
         self.replay: Optional[ReplayPlayer] = None
+        # 回放时的视频轨（mp4）；老库没有视频则为 None，走 camera_frames
+        self.video_track = None
         self.camera_service: Optional[CameraService] = None
         self.camera_factory = None                    # 测试/自检可注入假摄像头
         self.camera_config: Dict[str, Any] = {}
+        # 用户在摄像头页选过的设备（index 或名字）。None = 还没选过，按 config.ini。
+        # 放在窗口上是为了让「设备准备页 / 重启采集 / 命令行」都走同一个选择。
+        self.camera_index_choice: Optional[int] = None
+        self.camera_name_choice: str = ''
+        try:
+            from devices.camera_devices import load_choice
+            _choice = load_choice()
+            if _choice:
+                self.camera_index_choice = int(_choice.get('index', 0) or 0)
+                self.camera_name_choice = str(_choice.get('name') or '')
+        except Exception:                             # noqa: BLE001 - 读不到就用配置值
+            pass
         self.status = status or DeviceStatus()
         self.ble_start = ble_start
         self.ble_stop = ble_stop
-        # 眼动 UDP 接收线程（devices/eye_receiver.EyeReceiver），没启用时为 None。
-        # 由 run_monitor 创建，这里只持有引用，供「眼动仪」页读统计。
-        self.eye_service = eye_service
         # 打哈欠检测：配置 + 后台线程 + 状态快照（线程写、界面读）
         self.cfg = config
         self.yawn_state: Optional[YawnState] = None
@@ -1692,6 +2114,13 @@ class MonitorWindow(QMainWindow):
         # 放在窗口上而不是页面上，是为了让「不论从哪个入口启动摄像头」都能据此
         # 决定要不要自动拉起推理线程（设备准备页、命令行、脚本都会调 start_camera）。
         self.yawn_wanted: Optional[bool] = None
+        # 眼动分析（瞳孔直径 / 眨眼频率 / 眼睑开合）：与哈欠同一套线程模式，
+        # 但算法来自 eye_tool（SCRFD + MediaPipe FaceMesh 虹膜锚定）
+        self.eye_state = EyeSnapshot()
+        self.eye_worker: Optional[EyeWorker] = None
+        # 跨启停复用的眼动管线（见 stop_eye_worker 的说明）
+        self._eye_pipe = None
+        self.eye_wanted: Optional[bool] = None
         # 回放页「进入分析」时把「哪个库、哪一段」放这里，分析页自己去取
         self.review_selection: Optional[Dict[str, Any]] = None
         self.setWindowTitle('蓝牙生理数据采集 · 实时监测')
@@ -1860,6 +2289,15 @@ class MonitorWindow(QMainWindow):
         self.header_start_button.setMinimumWidth(96)
         self.header_start_button.clicked.connect(self.connect_devices)
         layout.addWidget(self.header_start_button)
+        # 换人不重启：只换会话目录与库，设备连接和摄像头流都不动
+        self.switch_button = QPushButton('切换会话')
+        self.switch_button.setMinimumWidth(96)
+        self.switch_button.setToolTip(
+            '换人 / 换任务：不重启程序、不断开设备与摄像头，\n'
+            '只把数据写到新的会话目录和新库。\n'
+            '当前会话会正常收尾（提交、回填汇总、关库）。')
+        self.switch_button.clicked.connect(self.prompt_switch_session)
+        layout.addWidget(self.switch_button)
         self.stop_button = QPushButton('结束采集')
         self.stop_button.setObjectName('Danger')
         self.stop_button.setMinimumWidth(96)
@@ -1883,15 +2321,22 @@ class MonitorWindow(QMainWindow):
         self.status_text = label('就绪', 'BrandSub')
         layout.addWidget(self.status_text)
         layout.addStretch(1)
+        self.status_right = label('', 'BrandSub')
+        layout.addWidget(self.status_right)
+        self._refresh_session_info()
+        return bar
+
+    def _refresh_session_info(self) -> None:
+        """底部右侧那串「库路径 | 被试 | 总线」。切换会话后要重刷。"""
         info = self.session_info
         parts = [info.get('db_path', '')]
         if info.get('subject'):
             parts.append('被试 ' + info['subject'])
         if info.get('server'):
             parts.append('总线 ' + info['server'])
-        self.status_right = label('  |  '.join(p for p in parts if p), 'BrandSub')
-        layout.addWidget(self.status_right)
-        return bar
+        text = '  |  '.join(p for p in parts if p)
+        self.status_right.setText(text)
+        self.status_right.setToolTip(text)
 
     # ------------------------------------------------------------- 阶段门控
     def page_index(self, name: str) -> int:
@@ -2007,6 +2452,9 @@ class MonitorWindow(QMainWindow):
         if hasattr(self, 'header_start_button'):
             self.header_start_button.setVisible(in_acq)
             self.stop_button.setVisible(in_acq)
+            # 切换会话只在采集段露出：回放/分析段点它没有意义
+            if hasattr(self, 'switch_button'):
+                self.switch_button.setVisible(in_acq and not self.review_only)
 
         self.prev_button.setEnabled(self.stage > 0 and self.can_enter(self.stage - 1))
         self.stage_hint.setStyleSheet('')
@@ -2056,6 +2504,21 @@ class MonitorWindow(QMainWindow):
         packets = load_packets(path, include=include, time_range=time_range)
         self.replay = ReplayPlayer(packets, self.buffers, speed=speed)
         self.replay.start()
+        # 回放画面：新库不存逐帧 JPEG，只能放 mp4；老库仍有 camera_frames 走原路。
+        # 这里挂着轨，由回放页的定时器按当前播放时间取帧。
+        self.video_track = None
+        try:
+            from ui.replay import VideoTrack, find_session_video
+            info = find_session_video(path)
+            if info:
+                self.video_track = VideoTrack(info['path'], info['start'], info['fps'])
+                print('[回放] 视频 {} · {:.1f} fps{}'.format(
+                    os.path.basename(info['path']), info['fps'],
+                    '' if not info.get('span') else
+                    '（真实帧率，漂移已校正 {:.1f}s）'.format(-info.get('drift', 0.0))),
+                    flush=True)
+        except Exception as exc:                          # noqa: BLE001
+            print('[回放] 视频不可用：{}'.format(exc), flush=True)
         page = getattr(self, 'status_page', None)
         if page is not None and hasattr(page, 'sync_session'):
             page.sync_session(path)
@@ -2068,34 +2531,55 @@ class MonitorWindow(QMainWindow):
         if self.replay is not None:
             self.replay.stop()
             self.replay = None
+        track = getattr(self, 'video_track', None)
+        if track is not None:
+            track.close()
+            self.video_track = None
 
     # ------------------------------------------------------------- 摄像头
     def default_camera_config(self) -> Dict[str, Any]:
-        """兜底配置。分辨率与帧率跟随摄像头页的固定值（640×480 / 10fps）。
+        """摄像头默认参数，全部来自 config.ini 的 [camera] 节。
 
-        改分辨率必须重开视频流（DSHOW 下 3~4 秒画面中断），而且下游都按 640×480
-        标定；帧率定 10fps 是为了压存储（30fps 约 3.7GB/小时，10fps 约 1.2GB/小时）。
-        这里跟随固定值，避免「连接设备」和摄像头页两条路径不一致。
+        默认 15fps 而不是 30fps：哈欠检测本身只有 6~7Hz，帧率翻倍只会让
+        会话库里的 JPEG 翻倍（一场 100 分钟从 4 GB 涨到 8 GB）。
+
+        index 优先用「摄像头页选过的那台」（存在 data/camera_prefs.json），
+        没选过才退回 config.ini 的 [camera] index —— 插拔 USB 后序号会漂，
+        用户选一次就该一直用那台。
         """
-        return {'index': 0, 'width': self.CAPTURE_SIZE[0], 'height': self.CAPTURE_SIZE[1],
-                'fps': self.CAPTURE_FPS, 'quality': 80,
-                'backend': 'dshow', 'camera': 'usb0'}
-
-    def _camera_start_config(self) -> Dict[str, Any]:
-        """启动摄像头该用哪份配置。
-
-        优先级：摄像头页当前控件值 > 上次启动用的 > 兜底默认。
-        之前「连接设备」按钮直接取 `self.camera_config or default_camera_config()`，
-        而 camera_config 初始为空，于是永远落到 640×480 —— 跟用户在摄像头页
-        选的 1280×720 对不上，表现就是「采集设置没生效」。
-        """
-        page = self._page_by_class('CameraPage')
-        if page is not None and hasattr(page, 'current_config'):
+        index = self.camera_index_choice
+        if index is None:
+            index = int(getattr(self.cfg, 'camera_index', 0))
+        width = int(getattr(self.cfg, 'camera_width', 1280))
+        height = int(getattr(self.cfg, 'camera_height', 720))
+        # 分辨率跟着设备走：config 里写的是"首选档"，这台设备支持不了就换成
+        # 最接近的可用档（换摄像头后不会因为写死的 720p/4K 直接打不开）。
+        try:
+            from devices.camera_devices import best_size_for, load_choice
+            name = self.camera_name_choice or (load_choice() or {}).get('name') or ''
+            width, height = best_size_for(str(name), (width, height))
+        except Exception:                             # noqa: BLE001
+            pass
+        # 采集走 ffmpeg 优先（auto）：它能绕开"驱动声明的低帧率"，
+        # OpenCV 只做兜底。见 devices/camera_receiver.FfmpegJpegSource 的注释。
+        if not name:
             try:
-                return page.current_config()
-            except Exception:                          # noqa: BLE001 - 控件还没建好时不硬失败
-                pass
-        return dict(self.camera_config or self.default_camera_config())
+                from devices.camera_devices import list_cameras
+                items = list_cameras()
+                name = next((str(i.get('name') or '') for i in items
+                             if int(i.get('index', -1)) == int(index)), '')
+            except Exception:                         # noqa: BLE001
+                name = ''
+        return {'index': int(index),
+                'name': str(name),
+                'pipe': 'auto',
+                'width': int(width),
+                'height': int(height),
+                'fps': float(getattr(self.cfg, 'camera_fps', 30.0)),
+                'quality': int(getattr(self.cfg, 'camera_quality', 80)),
+                'save_frames': bool(getattr(self.cfg, 'camera_save_frames', True)),
+                'save_video': bool(getattr(self.cfg, 'camera_save_video', True)),
+                'backend': 'dshow', 'camera': 'usb0'}
 
     def start_camera(self, config: Optional[Dict[str, Any]] = None) -> str:
         """启动 USB 摄像头采集（帧按目标帧率入库）。"""
@@ -2107,30 +2591,38 @@ class MonitorWindow(QMainWindow):
         self.camera_service = CameraService(self.camera_config, db_path=session_db,
                                             capture_factory=self.camera_factory)
         db_path = self.camera_service.start()
-        # 摄像头一起来就拉起人脸检测（画框）。界面上已经没有开关了，
-        # 三个入口（摄像头页、设备准备页、命令行）行为一致，都看 config 的 [vision] enabled。
+        # 摄像头一起来就按需拉起打哈欠检测（默认开启）。
+        # 这样不管是从摄像头页点「开始采集」、还是设备准备页/命令行启动，行为一致；
+        # 用户主动取消过勾选（yawn_wanted=False）就不会被重新拉起来。
         wanted = self.yawn_wanted
         if wanted is None:
             wanted = bool(getattr(self.cfg, 'vision_enabled', True))
         if wanted:
             self.start_yawn_monitor()
+        # 眼动分析不设开关：摄像头一起来就跑（用户明确要求去掉勾选框）
+        self.start_eye_worker()
         return db_path
 
     def stop_camera(self) -> None:
         if self.camera_service is not None:
-            # 先停推理（它在读 camera_service.latest_frame），再停采集
+            # 先停推理（它们都在读 camera_service.latest_frame），再停采集
             self.stop_yawn_monitor()
+            self.stop_eye_worker()
             self.camera_service.stop()
             self.camera_service = None
 
     # ------------------------------------------------------------- 打哈欠检测
+    def _storage(self):
+        """当前会话的 SensorDB（没连会话库时返回 None）。"""
+        return getattr(getattr(self.writer, 'recorder', None), 'storage', None)
+
     def _write_yawn_event(self, event: Dict[str, Any]) -> None:
         """把一次哈欠写进当前会话库，供事后分析用。
 
         走 SensorWriter 队列：推理线程只管判定，数据库写入由单线程串行执行，
         不会因为 SQLite 提交把推理卡住，也不会和其它采集写入抢锁。
         """
-        storage = getattr(getattr(self.writer, 'recorder', None), 'storage', None)
+        storage = self._storage()
         if storage is None:
             return
         payload = json.dumps(event, ensure_ascii=False)
@@ -2139,6 +2631,24 @@ class MonitorWindow(QMainWindow):
         try:
             self.writer.submit(lambda: storage.insert('yawn_events', payload, stamp))
         except Exception:                             # noqa: BLE001 - 写不进去也不能影响检测
+            pass
+
+    def _write_vision_frame(self, record: Dict[str, Any]) -> None:
+        """把每秒一条的视觉汇总写进 vision_frames 表。
+
+        存的是每秒聚合值而不是逐帧：一小时 3600 行、约 1 MB，
+        但足以还原"什么时候有脸、嘴张多大、判到哪一档疲劳"。
+        逐帧的原始判定在库里没有意义（帧本身就在 camera_frames）。
+        """
+        storage = self._storage()
+        if storage is None:
+            return
+        payload = json.dumps(record, ensure_ascii=False)
+        stamp = datetime.fromtimestamp(float(record['time'])).strftime(
+            '%Y-%m-%d %H:%M:%S.%f')
+        try:
+            self.writer.submit(lambda: storage.insert('vision_frames', payload, stamp))
+        except Exception:                             # noqa: BLE001
             pass
 
     def start_yawn_monitor(self) -> bool:
@@ -2158,6 +2668,14 @@ class MonitorWindow(QMainWindow):
 
         self.yawn_state = self.yawn_state or YawnState()
         self.yawn_state.reset()
+        # providers 由 [vision] device 决定：device=cpu 就只给 CPU，
+        # 换成 cuda 时装了 CUDA 运行时的机器会自动走 GPU，代码不用改。
+        providers = None
+        if cfg is not None and hasattr(cfg, 'vision_providers'):
+            try:
+                providers = cfg.vision_providers()
+            except Exception:                             # noqa: BLE001
+                providers = None
         monitor = YawnMonitor(
             self.camera_service,
             self.yawn_state,
@@ -2167,10 +2685,17 @@ class MonitorWindow(QMainWindow):
             cooldown_sec=getattr(cfg, 'vision_cooldown_sec', 5.0),
             dip_grace_sec=getattr(cfg, 'vision_dip_grace', 0.3),
             face_backend=getattr(cfg, 'vision_backend', 'auto'),
+            face_detector=getattr(cfg, 'vision_face_detector', 'scrfd'),
             face_conf=getattr(cfg, 'vision_face_conf', 0.35),
             center_band=getattr(cfg, 'vision_center_band', 0.25),
-            face_only=getattr(cfg, 'vision_face_only', True),
+            gate_enabled=getattr(cfg, 'vision_gate', True),
+            kp_conf=getattr(cfg, 'vision_kp_conf', 0.5),
+            mouth_low_ratio=getattr(cfg, 'vision_mouth_low', 0.95),
+            mouth_crop=bool(getattr(cfg, 'vision_mouth_crop', False)),
+            providers=providers,
+            gpu_fallback=bool(getattr(cfg, 'vision_gpu_fallback', True)),
             on_event=self._write_yawn_event,
+            on_frame=self._write_vision_frame,
         )
         self.yawn_monitor = monitor
         monitor.start()
@@ -2191,6 +2716,63 @@ class MonitorWindow(QMainWindow):
         self.stop_yawn_monitor()
         return False
 
+    # ------------------------------------------------------------- 眼动分析
+    def _write_eye_sample(self, payload: Dict[str, Any], ts: str) -> None:
+        """眼动样本入库。
+
+        走 SensorWriter 队列的原因和哈欠事件一样：数据库写入由单线程串行执行。
+        直接在推理线程里 insert 会跟摄像头写索引线程抢同一个 SQLite，
+        实测报 "database is locked"。
+        """
+        storage = self._storage()
+        if storage is None:
+            return
+        self.writer.submit(lambda: storage.insert('eye_data', payload, ts))
+
+    def start_eye_worker(self) -> bool:
+        """启动眼动推理线程。摄像头没开时返回 False。"""
+        if self.eye_worker is not None and self.eye_worker.is_alive():
+            return True
+        if self.camera_service is None:
+            return False
+
+        cfg = self.cfg
+        self.eye_state = EyeSnapshot(loading=True)
+        # 固定 auto：eye_tool 的 pick_providers 会优先 CUDA。不能跟着
+        # [vision] device 走——那个是哈欠检测的 torch 设置（现场配成 cpu），
+        # 拿它来决定眼动会让 4060 白闲着，720p 下单帧要慢好几倍。
+        # interval=0.01：只做"有没有新帧"的轻量检查，不限制处理速率。
+        # 实测算法 13.2 ms/帧（720p，76 fps 上限），帧源 30 fps 时占用约 40%，
+        # 之前设 0.05（20Hz）反而成了瓶颈——眨眼只有 100~400 ms，
+        # 20Hz 时 100 ms 的眨眼只落 2 帧，容易漏。
+        # pipe=上一场留下的管线：只 reset 状态，不重建模型。重建一次会让
+        # onnxruntime/CUDA 留下 16 个线程和 17 MB，gc 回收不掉（见 stop_eye_worker）。
+        worker = EyeWorker(self.camera_service, sink=self._write_eye_sample,
+                           interval=0.01, provider='auto',
+                           pipe=getattr(self, '_eye_pipe', None))
+        self.eye_worker = worker
+        worker.start()
+        print('[眼动] 推理线程已启动', flush=True)
+        return True
+
+    def stop_eye_worker(self) -> None:
+        worker, self.eye_worker = self.eye_worker, None
+        if worker is not None:
+            worker.stop()
+            # 把管线留下来给下一次复用。销毁重建会让 onnxruntime + CUDA
+            # 留下线程池（实测每次 +16 线程 / +17 MB，gc 只回收 7 个），
+            # 现场一天换几十次人就会累积到几百线程、一两 G 内存。
+            if getattr(worker, 'pipe', None) is not None:
+                self._eye_pipe = worker.pipe
+        self.eye_state = EyeSnapshot()
+
+    def set_eye_enabled(self, enabled: bool) -> bool:
+        """界面勾选框的入口。返回是否真的处于启用状态。"""
+        if enabled:
+            return self.start_eye_worker()
+        self.stop_eye_worker()
+        return False
+
     # ------------------------------------------------------------- 设备准备
     def connect_devices(self) -> None:
         """一键连接：启动 BLE 扫描/连接 + 打开摄像头。"""
@@ -2206,11 +2788,99 @@ class MonitorWindow(QMainWindow):
                 self.status.set('bracelet', 'error', '', str(exc))
         if self.camera_service is None or not self.camera_service.running:
             try:
-                self.start_camera(self._camera_start_config())
+                self.start_camera(self.camera_config or self.default_camera_config())
             except Exception as exc:                  # noqa: BLE001
                 self.status.set('camera', 'error', '', str(exc))
 
     # ------------------------------------------------------------- 采集阶段
+    def prompt_switch_session(self) -> None:
+        """顶栏「切换会话」：弹登录框填新的人员/任务，然后热切换。"""
+        from ui.profile import ProfileDialog
+
+        try:
+            profile = ProfileDialog.collect(self.cfg, self)
+        except Exception as exc:                          # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, '打开不了会话信息', str(exc))
+            return
+        if profile is None:
+            return                                        # 用户取消
+        if getattr(profile, 'reviewing', False):
+            QtWidgets.QMessageBox.information(
+                self, '仅回看模式',
+                '「直接查看历史」不采集数据，不需要切换会话。')
+            return
+        try:
+            path = self.switch_session(profile)
+        except Exception as exc:                          # noqa: BLE001
+            QtWidgets.QMessageBox.warning(self, '切换会话失败', str(exc))
+            return
+        self.status_text.setText('已切换到新会话')
+        QtWidgets.QMessageBox.information(
+            self, '已切换会话',
+            '新会话：{}\n\n数据库：\n{}\n\n设备与摄像头没有断开，可以继续采集。'.format(
+                profile.session_subdir(), path))
+
+    def switch_session(self, profile) -> str:
+        """运行中切换到新会话：停写 → flush → 关库 → 新建目录与库 → 恢复写入。
+
+        换人不用重启进程，靠的是**会话与进程解耦**：
+          * BLE 接收线程一直接在跑，数据只是往写库队列里塞；真正的换库动作
+            提交进同一个队列，排在已入队任务之后，天然串行，不会写串库；
+          * 摄像头只换「写到哪个库 / 哪个目录」，CaptureThread 照常出帧，
+            换的瞬间不重开设备（DShow 重开要 1~6 秒，换人会掉一段数据）。
+
+        profile 需要有 name / task / started_at / session_subdir()（ui.profile.Profile）。
+        """
+        if self.writer is None:
+            raise RuntimeError('没有写库线程，无法切换会话')
+        from core.db_storage import SensorDB
+
+        cfg = self.cfg
+        old_storage = self._storage()
+        new_storage = SensorDB(
+            data_dir=getattr(cfg, 'data_dir', None) or None,
+            commit_interval=getattr(cfg, 'commit_interval', 0.5),
+            commit_rows=getattr(cfg, 'commit_rows', 2000),
+            session_subdir=profile.session_subdir())
+
+        def _swap():
+            # 这段在写库线程里执行：它前面所有入库任务都已落地，之后的任务
+            # 才会看到新的 storage，因此不会出现"旧库关了还有任务写它"
+            try:
+                if old_storage is not None:
+                    old_storage.commit()
+                    old_storage.close()
+                self.writer.recorder.storage = new_storage
+            except Exception as exc:                      # noqa: BLE001
+                print('[会话] 换库失败：{}'.format(exc), flush=True)
+
+        self.writer.submit(_swap)
+        if not self.writer.drain():
+            print('[会话] 等待写库队列清空超时，继续切换（可能丢少量数据）', flush=True)
+
+        # 摄像头：只换目标，不重开设备
+        if self.camera_service is not None and self.camera_service.running:
+            try:
+                self.camera_service.switch_session(new_storage.db_path)
+            except Exception as exc:                      # noqa: BLE001
+                print('[会话] 摄像头换库失败：{}'.format(exc), flush=True)
+
+        self.session_info.update({
+            'db_path': new_storage.db_path,
+            'subject': '{} / {}'.format(profile.name, profile.task),
+            'server': '{}:{}'.format(profile.server_host,
+                                     getattr(cfg, 'server_port', 0)),
+        })
+        self.session_info['profile'] = profile
+        # 新会话：曲线清空、采集基线重记（否则「这次采到没有」会用上一场的存量）
+        self.buffers.reset()
+        self.begin_acquisition()
+        self.invalidate_from(1)
+        self._refresh_session_info()
+        print('[会话] 已切换：{} / {}'.format(profile.name, profile.task), flush=True)
+        print('[存储] ' + new_storage.db_path, flush=True)
+        return new_storage.db_path
+
     def begin_acquisition(self) -> None:
         """开始一次采集：记录计数器基线，用于结束时判断"这次到底采到没有"。"""
         counters = self.buffers.snapshot()['counters']

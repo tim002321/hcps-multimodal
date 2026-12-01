@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""USB 摄像头采集：按目标帧率截帧 -> 照片落盘 + 视频录制 -> 元数据入库。
+"""USB 摄像头采集：按目标帧率截帧 -> 图片存文件夹 + 视频存 mp4 -> 库里只留索引。
 
-设计（和 BLE 那套保持同样的线程边界）：
+为什么不再把 JPEG 塞进数据库
+    一帧 640×480/JPEG80 约 40~70 KB，15fps 一小时 2.5~3.7 GB。以前这些 BLOB
+    全在会话库的 camera_frames 里，导致：一场会话的 .db 动辄几 GB，翻页/查询/
+    拷贝都别扭；回放要把整表读进内存（一小时 54k 帧 ≈ 3 GB）。
+    现在图片和视频落到会话目录下的文件夹，库里只留 (时间, 帧号, 相对路径)，
+    一个会话的索引不到 1 MB。
 
-    采集线程（cv2.VideoCapture.read）        —— 只读帧、编码、塞给写库队列
-        ├─ latest_frame（加锁的一个槽）      —— 界面定时取最新帧显示
-        └─ CameraWriter.submit(record)      —— 写库线程：照片落盘 + 批量写元数据
+落盘结构（都在会话库所在目录下）
+    camera_<时间戳>/
+        frames/000001.jpg …     逐帧图片（帧号命名，排序即时间序）
+        video_<时间戳>.mp4      整段录像（合成失败时退成 .avi/MJPG）
+    <会话库>.db
+        camera_frames(time, camera, frame_index, width, height, jpeg, file)
+            jpeg 留空（老版本是 BLOB），file 是相对会话库目录的路径
+        camera_sessions(..., dir, video, video_frames)
 
-* **按目标帧率节拍丢帧**：摄像头本身可能是 30fps 或更高，读到的帧如果早于
-  目标间隔就丢弃（计入 dropped），保证入库帧率稳定在目标值；实测帧率供界面显示。
-* **照片不进数据库**：帧编码成 JPEG 后写到会话目录的 `frames/` 下，
-  库里 `camera_frames` 只记 (time, camera, frame_index, width, height, file_name)。
-  这样库体积只有几十 KB，几万张照片也不会把库撑到 GB 级、也不会拖慢回放读取。
-* **视频旁路录制**：同一批帧同时交给 `VideoRecorder` 编成 mp4，放在 `video/`。
-  录制失败只影响视频，拍照和写库不受影响。
-* 目录规则见 `core/media_paths.py`。
+线程边界（和 BLE 那套一致）：
+    采集线程（cv2.VideoCapture.read）—— 只读帧、编码、塞给写盘队列
+        ├─ latest_frame（加锁的一个槽）—— 界面/推理线程取最新帧
+        └─ CameraWriter.submit(record) —— 写盘线程：存图 + 合成视频 + 写索引
+
+单独运行（无界面）：
+    python camera_receiver.py --index 0 --seconds 10
 """
-
 from __future__ import annotations
 
 import argparse
@@ -30,19 +38,23 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from core.config import DATA_DIR
-from core import media_paths as media
-from devices.camera_media import FrameStore, VideoRecorder
 
 TIME_FORMAT = '%Y-%m-%d %H:%M:%S.%f'
 DEFAULT_WIDTH = 640
 DEFAULT_HEIGHT = 480
-DEFAULT_FPS = 15.0
+DEFAULT_FPS = 15.0     # 与 config.ini 的 [camera] fps 保持一致；哈欠检测只需 6~7Hz
 DEFAULT_QUALITY = 80
+# 每 1000 帧一个子目录：一场 100 分钟 15fps 有 9 万帧，平铺在一个目录里
+# Windows 资源管理器打开要十几秒，分桶后每层最多 1000 个文件。
+FRAMES_PER_DIR = 1000
+
+
+def frame_rel(index: int) -> str:
+    """帧文件相对 frames/ 的路径：0001/000123.jpg。"""
+    index = int(index)
+    return '{:04d}/{:06d}.jpg'.format(index // FRAMES_PER_DIR, index)
 
 DDL = [
-    # 照片本体在 frames/ 里，这里只记元数据 + 文件名。
-    # 老库仍是 jpeg BLOB 结构（CREATE TABLE IF NOT EXISTS 不会改已有表），
-    # 读侧用 PRAGMA table_info 判断，写侧检测到旧结构会退回 BLOB 写入。
     """CREATE TABLE IF NOT EXISTS camera_frames (
            id INTEGER PRIMARY KEY AUTOINCREMENT,
            time TEXT NOT NULL,
@@ -50,7 +62,8 @@ DDL = [
            frame_index INTEGER NOT NULL,
            width INTEGER,
            height INTEGER,
-           file_name TEXT NOT NULL DEFAULT ''
+           jpeg BLOB,
+           file TEXT
        )""",
     'CREATE INDEX IF NOT EXISTS idx_camera_frames_time ON camera_frames(time)',
     'CREATE INDEX IF NOT EXISTS idx_camera_frames_index ON camera_frames(frame_index)',
@@ -62,61 +75,190 @@ DDL = [
            width INTEGER,
            height INTEGER,
            target_fps REAL,
-           frame_count INTEGER DEFAULT 0
-       )""",
-    """CREATE TABLE IF NOT EXISTS camera_videos (
-           id INTEGER PRIMARY KEY AUTOINCREMENT,
-           started_at TEXT,
-           ended_at TEXT,
-           camera TEXT,
-           width INTEGER,
-           height INTEGER,
-           fps REAL,
            frame_count INTEGER DEFAULT 0,
-           duration REAL DEFAULT 0,
-           file_name TEXT
+           dir TEXT,
+           video TEXT,
+           video_frames INTEGER DEFAULT 0,
+           video_started_at TEXT,
+           video_ended_at TEXT
        )""",
 ]
+
+# 老库升级：camera_frames 少了 file 列，camera_sessions 少了三列
+MIGRATE_COLUMNS = {
+    'camera_frames': [('file', 'TEXT')],
+    'camera_sessions': [('dir', 'TEXT'), ('video', 'TEXT'), ('video_frames', 'INTEGER'),
+                        # 视频首帧/末帧的绝对时间。mp4 按目标帧率写，实际采集
+                        # 帧率往往低一些，视频时长会比墙钟短几分钟；回放要按
+                        # 「帧数/(末-首)」算真实帧率才对得上时间轴。
+                        ('video_started_at', 'TEXT'), ('video_ended_at', 'TEXT')],
+}
 
 
 def now_str() -> str:
     return datetime.now().strftime(TIME_FORMAT)
 
 
+def ensure_columns(conn: sqlite3.Connection) -> None:
+    """给老版本的库补列（同一个会话里重启摄像头会复用已有表）。"""
+    for table, columns in MIGRATE_COLUMNS.items():
+        try:
+            have = {row[1] for row in conn.execute('PRAGMA table_info("%s")' % table)}
+        except sqlite3.Error:
+            continue
+        if not have:
+            continue
+        for name, kind in columns:
+            if name not in have:
+                try:
+                    conn.execute('ALTER TABLE "%s" ADD COLUMN %s %s' % (table, name, kind))
+                except sqlite3.Error:
+                    pass
+
+
+def open_video(path: str, fps: float, size: Tuple[int, int]):
+    """开一个录像文件；mp4v 不可用时退成 avi/MJPG。返回 (writer, 实际路径)。"""
+    import cv2
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or '.', exist_ok=True)
+    for candidate, fourcc in ((path, 'mp4v'), (os.path.splitext(path)[0] + '.avi', 'MJPG')):
+        try:
+            writer = cv2.VideoWriter(candidate, cv2.VideoWriter_fourcc(*fourcc),
+                                     float(fps), size)
+        except Exception:                                 # noqa: BLE001
+            continue
+        if writer is not None and writer.isOpened():
+            return writer, candidate
+        try:
+            writer.release()
+        except Exception:                                 # noqa: BLE001
+            pass
+    return None, ''
+
+
 class CameraWriter(threading.Thread):
-    """把帧写进 SQLite：批量插入 + 定期提交，避免每帧一次 fsync 拖慢采集。"""
+    """把帧写到文件夹：图片逐张存、视频连续合成、库里只写索引。"""
 
     def __init__(self, db_path: str, camera: str = 'usb0', target_fps: float = DEFAULT_FPS,
-                 batch_rows: int = 30, commit_interval: float = 0.5, max_queue: int = 3000,
-                 frames_dir: Optional[str] = None, video_dir: Optional[str] = None,
-                 video_fps: float = 15.0,
-                 frame_size: Tuple[int, int] = (DEFAULT_WIDTH, DEFAULT_HEIGHT)):
+                 frames_dir: Optional[str] = None, video_path: Optional[str] = None,
+                 save_frames: bool = True, save_video: bool = True,
+                 batch_rows: int = 30, commit_interval: float = 0.5, max_queue: int = 3000):
         super().__init__(name='camera-writer', daemon=True)
         self.db_path = db_path
         self.camera = camera
         self.target_fps = target_fps
         self.batch_rows = batch_rows
         self.commit_interval = commit_interval
+        self.save_frames = bool(save_frames)
+        self.save_video = bool(save_video)
+
+        base = os.path.dirname(os.path.abspath(db_path))
+        self.frames_dir = frames_dir or os.path.join(base, 'camera_frames')
+        self.video_path = video_path or ''
+        self.data_dir = base                     # file 列存相对这个目录的路径
+
         self.queue: 'queue.Queue[Optional[tuple]]' = queue.Queue(maxsize=max_queue)
         self._stop_event = threading.Event()          # 注意别叫 _stop：Thread 自带 _stop() 方法
         self.stats = {'written': 0, 'dropped': 0, 'errors': 0, 'queue_max': 0,
-                      'video_frames': 0, 'video_ok': False, 'video_file': '',
-                      'video_error': ''}
+                      'files': 0, 'video_frames': 0, 'video': ''}
+        self._video_failed = False       # 编码器打不开就只存图片，不再每批重试
         self.session_id: Optional[int] = None
         self.conn: Optional[sqlite3.Connection] = None
-        # 摄像头真实输出尺寸，由 CameraCapture 在打开后回填。
-        # 和 camera_frames.width/height（编码后的目标尺寸）分开记：
-        # 两者不一致就说明 cap.set() 没被驱动接受，画面是放大出来的。
-        self.native_resolution: Optional[Tuple[int, int]] = None
-        # 照片/视频目录；为空表示不落文件（此时退回旧版 BLOB 写入）
-        self.frames_dir = frames_dir
-        self.video_dir = video_dir
-        self.video_fps = float(video_fps)
-        self.frame_size = (int(frame_size[0]), int(frame_size[1]))
-        self.frames: Optional[FrameStore] = None
-        self.video: Optional[VideoRecorder] = None
-        self.legacy_schema = False
-        self.video_started_at = ''
+        self.video = None                # 当前会话的 mp4 写入器（换会话时 release）
+        # 换会话请求：采集线程只往队列塞帧，切换由本线程在批次边界执行
+        self._pending_switch: Optional[dict] = None
+        self._switch_lock = threading.Lock()
+        # 视频首帧/末帧的绝对时间（回放按它折算真实帧率）
+        self._video_first_stamp = ''
+        self._video_last_stamp = ''
+
+    # ------------------------------------------------------------- 会话切换
+    def switch_session(self, db_path: str, frames_dir: Optional[str] = None,
+                       video_path: str = '') -> None:
+        """请求切到新会话（新库 + 新目录）。**不停止采集线程**。
+
+        实际动作由写盘线程在下一批落盘之后执行：先把队列里剩的帧写完、
+        回填旧会话汇总、收尾旧 mp4、关旧库，再开新库、写新会话行。
+        采集线程（CameraCapture）只是继续往队列塞帧，完全感知不到——
+        换的是"往哪里存"，不是"从哪里取"。
+        """
+        base = os.path.dirname(os.path.abspath(db_path))
+        target = {
+            'db_path': db_path,
+            'frames_dir': frames_dir or os.path.join(base, 'camera_frames'),
+            'video_path': video_path,
+            'data_dir': base,
+        }
+        with self._switch_lock:
+            self._pending_switch = target
+
+    def _take_switch(self) -> Optional[dict]:
+        with self._switch_lock:
+            target = self._pending_switch
+            self._pending_switch = None
+        return target
+
+    def _apply_switch(self, target: dict) -> None:
+        self.db_path = target['db_path']
+        self.frames_dir = target['frames_dir']
+        self.video_path = target['video_path']
+        self.data_dir = target['data_dir']
+        if self.save_frames:
+            try:
+                os.makedirs(self.frames_dir, exist_ok=True)
+            except OSError as exc:
+                self.save_frames = False
+                print('[摄像头] 图片目录建不出来，改为只存视频：{}'.format(exc), flush=True)
+        # 新会话的统计从 0 起（对外"这场采到多少"的语义就是单个会话）
+        self.stats.update({'written': 0, 'files': 0, 'video_frames': 0,
+                           'video': '', 'dropped': 0, 'errors': 0})
+        self._video_first_stamp = ''
+        self._video_last_stamp = ''
+        self._video_failed = False
+
+    def _open_session(self) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.execute('PRAGMA journal_mode=WAL')
+        self.conn.execute('PRAGMA synchronous=NORMAL')
+        self.conn.execute('PRAGMA busy_timeout=5000')   # 与 BLE 传感器库共用同一个文件时避免 locked
+        for ddl in DDL:
+            self.conn.execute(ddl)
+        ensure_columns(self.conn)
+        # 懒建：等第一帧到了在 _flush 里按实际分辨率开（DSHOW 预热常常 >1 秒）
+        self.video = None
+        self.conn.execute(
+            'INSERT INTO camera_sessions (started_at, camera, width, height, target_fps, dir, video)'
+            ' VALUES (?,?,?,?,?,?,?)',
+            (now_str(), self.camera, None, None, self.target_fps,
+             self._rel(os.path.dirname(self.frames_dir)) if self.save_frames else '',
+             ''))
+        self.session_id = self.conn.execute('SELECT last_insert_rowid()').fetchone()[0]
+        self.conn.commit()
+
+    def _close_session(self) -> None:
+        """收尾当前会话：关 mp4、回填汇总、关库。"""
+        if self.video is not None:
+            try:
+                self.video.release()
+            except Exception:                             # noqa: BLE001
+                pass
+            self.video = None
+        if self.conn is not None:
+            try:
+                self.conn.execute(
+                    'UPDATE camera_sessions SET ended_at=?, frame_count=?, video_frames=?, video=?,'
+                    ' video_started_at=?, video_ended_at=? WHERE id=?',
+                    (now_str(), self.stats['written'], self.stats['video_frames'],
+                     self._rel(self.stats['video']) if self.stats['video'] else '',
+                     self._video_first_stamp or None,
+                     self._video_last_stamp or None,
+                     self.session_id))
+                self.conn.commit()
+            except Exception as exc:                      # noqa: BLE001
+                print('[摄像头] 会话收尾失败：{}'.format(exc), flush=True)
+            self.conn.close()
+            self.conn = None
 
     # ------------------------------------------------------------- 采集线程调用
     def submit(self, record: tuple) -> None:
@@ -128,48 +270,94 @@ class CameraWriter(threading.Thread):
             return
         self.stats['queue_max'] = max(self.stats['queue_max'], self.queue.qsize())
 
+    # ------------------------------------------------------------- 落盘
+    def _rel(self, path: str) -> str:
+        try:
+            return os.path.relpath(path, self.data_dir).replace(os.sep, '/')
+        except ValueError:                        # 跨盘符时退成绝对路径
+            return path
+
+    def _flush(self, pending, conn, video) -> None:
+        """一批帧：先落盘，再一次性写索引。返回（可能是新建的）视频对象。"""
+        import cv2
+        import numpy as np
+
+        rows = []
+        for stamp, camera, index, width, height, jpeg in pending:
+            rel = ''
+            if self.save_frames and jpeg:
+                rel_in_frames = frame_rel(index)
+                path = os.path.join(self.frames_dir, *rel_in_frames.split('/'))
+                try:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path, 'wb') as handle:
+                        handle.write(jpeg)
+                    rel = self._rel(path)
+                    self.stats['files'] += 1
+                except OSError as exc:
+                    self.stats['errors'] += 1
+                    print('[摄像头] 存图失败：{}'.format(exc), flush=True)
+            # 视频在拿到第一帧、知道分辨率之后才建（摄像头 DSHOW 预热常常要 1 秒以上，
+            # 之前用 queue.get(timeout=1) 等首帧，等不到就整场不录像）
+            if video is None and self.save_video and jpeg and not self._video_failed:
+                video, real_path = open_video(
+                    self.video_path or os.path.join(os.path.dirname(self.frames_dir),
+                                                    'video.mp4'),
+                    self.target_fps, (int(width), int(height)))
+                if video is None:
+                    self._video_failed = True
+                    print('[摄像头] 视频编码器打不开，本次只存图片', flush=True)
+                else:
+                    self.stats['video'] = real_path
+                    print('[摄像头] 录像写：{}'.format(real_path), flush=True)
+            if video is not None and jpeg:
+                frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                if frame is not None:
+                    if frame.shape[1] != width or frame.shape[0] != height:
+                        frame = cv2.resize(frame, (width, height),
+                                           interpolation=cv2.INTER_AREA)
+                    try:
+                        video.write(frame)
+                        self.stats['video_frames'] += 1
+                        # 记首末帧的绝对时间：mp4 是按目标帧率写的，实际采集
+                        # 帧率更低（掉帧），所以视频时长比墙钟短——回放要用
+                        # 「帧数/(末-首)」折算真实帧率，否则越到后面错得越多。
+                        if not self._video_first_stamp:
+                            self._video_first_stamp = stamp
+                        self._video_last_stamp = stamp
+                    except Exception as exc:          # noqa: BLE001
+                        self.stats['errors'] += 1
+                        print('[摄像头] 写视频失败：{}'.format(exc), flush=True)
+            # jpeg 留空串：老库这一列是 NOT NULL，空 BLOB 能过；新库只有索引。
+            # 不存图（save_frames=False）时**整行都不写**：图都不落盘了，逐帧索引
+            # 没有任何用处，只会让会话库白白多出几十万行（30fps×100 分钟≈18 万行）。
+            # 回放看的是 mp4，不依赖这张表；需要逐帧时把 save_frames 打开即可。
+            if self.save_frames:
+                rows.append((stamp, camera, index, width, height, b'', rel))
+
+        try:
+            if rows:
+                conn.executemany(
+                    'INSERT INTO camera_frames (time, camera, frame_index, width, height, jpeg, file)'
+                    ' VALUES (?,?,?,?,?,?,?)', rows)
+                conn.commit()
+            # written 一直表示"采到的帧数"（不存图时没有索引行，但它仍要反映采集量，
+            # 「有没有采到数据」的判断和会话汇总都看这个值）
+            self.stats['written'] += len(pending)
+        except Exception as exc:                      # noqa: BLE001 - 写库失败不拖垮采集
+            self.stats['errors'] += 1
+            print('[摄像头] 写索引失败：{}'.format(exc), flush=True)
+        return video
+
     # ------------------------------------------------------------- 线程主体
     def run(self) -> None:
-        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self.conn.execute('PRAGMA journal_mode=WAL')
-        self.conn.execute('PRAGMA synchronous=NORMAL')
-        self.conn.execute('PRAGMA busy_timeout=5000')   # 与 BLE 传感器库共用同一个文件时避免 locked
-        for ddl in DDL:
-            self.conn.execute(ddl)
-
-        # 老库的 camera_frames 是 jpeg BLOB 结构、没有 file_name 列。
-        # CREATE TABLE IF NOT EXISTS 不会改已有表，所以这里探测一次并退回旧写入方式；
-        # 否则 INSERT 会报 no column named file_name，整场采集一条都写不进去。
-        columns = {row[1] for row in self.conn.execute('PRAGMA table_info(camera_frames)')}
-        self.legacy_schema = ('file_name' not in columns) and ('jpeg' in columns)
-        if self.legacy_schema:
-            print('[摄像头] 目标库是旧版 camera_frames（jpeg BLOB），本次按旧结构写入、照片不另存文件',
-                  flush=True)
-        elif self.frames_dir:
-            self.frames = FrameStore(self.frames_dir)
-
-        if self.video_dir:
-            stem = 'video_{}'.format(datetime.now().strftime('%Y%m%d_%H%M%S'))
-            self.video = VideoRecorder(self.video_dir, stem,
-                                       size=self.frame_size, fps=self.video_fps)
-            self.video.start()
-            self.video_started_at = now_str()
-
-        self.conn.execute(
-            'INSERT INTO camera_sessions (started_at, camera, width, height, target_fps)'
-            ' VALUES (?,?,?,?,?)',
-            (now_str(), self.camera, None, None, self.target_fps))
-        self.session_id = self.conn.execute('SELECT last_insert_rowid()').fetchone()[0]
-        self.conn.commit()
-
-        if self.legacy_schema:
-            insert_sql = ('INSERT INTO camera_frames (time, camera, frame_index, width, height, jpeg)'
-                          ' VALUES (?,?,?,?,?,?)')
-        else:
-            insert_sql = ('INSERT INTO camera_frames'
-                          ' (time, camera, frame_index, width, height, file_name)'
-                          ' VALUES (?,?,?,?,?,?)')
+        if self.save_frames:
+            try:
+                os.makedirs(self.frames_dir, exist_ok=True)
+            except OSError as exc:
+                self.save_frames = False
+                print('[摄像头] 图片目录建不出来，改为只存视频：{}'.format(exc), flush=True)
+        self._open_session()
 
         pending = []
         last_commit = time.time()
@@ -179,95 +367,141 @@ class CameraWriter(threading.Thread):
             except queue.Empty:
                 record = None
             if record is not None:
-                row = self._stage(record)
-                if row is not None:
-                    pending.append(row)
+                pending.append(record)
             now = time.time()
             if pending and (len(pending) >= self.batch_rows
                             or now - last_commit >= self.commit_interval
                             or (record is None and self._stop_event.is_set())):
-                self._flush(pending, insert_sql)
-                pending = []
+                self.video = self._flush(pending, self.conn, self.video)
+                pending.clear()
                 last_commit = now
+
+            # 换会话：先把手上这批写完，再收尾旧会话、开新会话。
+            # 采集线程不受影响，队列里的后续帧会落到新库里。
+            target = self._take_switch()
+            if target is not None:
+                if pending:
+                    self.video = self._flush(pending, self.conn, self.video)
+                    pending.clear()
+                    last_commit = time.time()
+                self._close_session()
+                self._apply_switch(target)
+                self._open_session()
+                print('[摄像头] 已切到新会话库 {}'.format(self.db_path), flush=True)
+
             if record is None and self._stop_event.is_set() and self.queue.empty():
                 break
         if pending:
-            self._flush(pending, insert_sql)
-        self._finish()
+            self.video = self._flush(pending, self.conn, self.video)
+        self._close_session()
 
-    # ------------------------------------------------------------- 写库线程内部
-    def _stage(self, record: tuple) -> Optional[tuple]:
-        """处理一帧：照片落盘 + 视频入队，返回要写库的那一行；落盘失败返回 None。"""
-        stamp, camera, index, width, height, jpeg = record
-        if self.legacy_schema:
-            if self.video is not None:
-                self.video.submit(jpeg, stamp)
-            return record
-
-        name = ''
-        if self.frames is not None:
-            name = self.frames.save(jpeg) or ''
-            if not name:
-                self.stats['errors'] += 1
-                return None           # 照片没写成，就别留一条指向空文件的记录
-        if self.video is not None:
-            self.video.submit(jpeg, stamp)
-        return (stamp, camera, index, width, height, name)
-
-    def _flush(self, rows: list, sql: str) -> None:
-        try:
-            self.conn.executemany(sql, rows)
-            self.conn.commit()
-            self.stats['written'] += len(rows)
-        except Exception as exc:                  # noqa: BLE001 - 写库失败不拖垮采集
-            self.stats['errors'] += 1
-            print('[摄像头] 写库失败：{}'.format(exc), flush=True)
-
-    def _finish(self) -> None:
-        """停视频、补 camera_videos、收尾 camera_sessions。"""
-        if self.video is not None:
-            self.video.close()
-            info = self.video.info()
-            self.stats['video_frames'] = info['frames']
-            self.stats['video_ok'] = bool(info['ok'])
-            self.stats['video_file'] = info['file']
-            self.stats['video_error'] = info['error']
-            if info['file'] and self.conn is not None:
-                try:
-                    self.conn.execute(
-                        'INSERT INTO camera_videos (started_at, ended_at, camera, width, height,'
-                        ' fps, frame_count, duration, file_name) VALUES (?,?,?,?,?,?,?,?,?)',
-                        (self.video_started_at, now_str(), self.camera,
-                         info['width'], info['height'], info['fps'],
-                         info['frames'], info['duration'],
-                         os.path.basename(info['file'])))
-                except Exception as exc:              # noqa: BLE001
-                    print('[摄像头] 写 camera_videos 失败：{}'.format(exc), flush=True)
-            self.video = None
-
-        if self.conn is not None:
-            # width/height 记的是摄像头真实输出，target_fps 记的是配置目标；
-            # 想知道「set 有没有生效」，比一下这两组的实际帧尺寸即可。
-            native_w, native_h = self.native_resolution or (None, None)
-            try:
-                self.conn.execute(
-                    'UPDATE camera_sessions SET ended_at=?, frame_count=?, width=?, height=?'
-                    ' WHERE id=?',
-                    (now_str(), self.stats['written'], native_w, native_h, self.session_id))
-            except Exception as exc:                  # noqa: BLE001
-                print('[摄像头] 更新 camera_sessions 失败：{}'.format(exc), flush=True)
-            self.conn.commit()
-            self.conn.close()
-            self.conn = None
-
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 8.0) -> None:
         self._stop_event.set()
         if self.is_alive():
             self.join(timeout)
 
 
+class FfmpegJpegSource:
+    """ffmpeg 管道 → MJPEG 字节流 → 切出 JPEG 帧。
+
+    为什么不用 OpenCV 直接读：DShow 后端会被**驱动声明的能力**卡住。
+    实测那台 "1080P USB Camera"：驱动声明 1080p 只有 5fps、720p 10fps，
+    `cv2.VideoCapture` 就真的只给 5 / 9.9 fps；而 ffmpeg 直接按 30 请求，
+    实收 29.8 / 30.1 fps。同一台设备、同一台机器，差 6 倍。
+
+    输出选 MJPEG 而不是 rawvideo：下游（CameraWriter、预览、推理）本来就要
+    JPEG，直接拿字节流可以省掉采集线程里每帧一次 imencode（1080p 约 5~8ms）。
+    设备不支持 MJPG 时由 ffmpeg 转码（-c:v mjpeg），对上层没有区别。
+    """
+
+    def __init__(self, device: str, width: int, height: int, fps: float,
+                 quality: int = 80, ffmpeg: str = ''):
+        import subprocess
+        if not device:
+            raise RuntimeError('没有设备名（ffmpeg 需要按名字打开摄像头）')
+        if not ffmpeg:
+            from devices.camera_devices import find_ffmpeg
+            ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError('找不到 ffmpeg')
+        self.device = device
+        # JPEG 质量 80 → mjpeg 的 -q:v 8（2~31，越小越好）
+        q = max(2, min(31, int(round(31 - float(quality) * 0.29))))
+        cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error',
+               '-f', 'dshow',
+               '-video_size', '{}x{}'.format(int(width), int(height)),
+               '-framerate', str(max(1, int(round(float(fps))))),
+               '-i', 'video={}'.format(device),
+               '-c:v', 'mjpeg', '-q:v', str(q),
+               '-f', 'mjpeg', '-']
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, bufsize=0)
+        self._buf = bytearray()
+        self._closed = False
+        self._frames = 0
+        self._started = time.monotonic()
+
+    # ------------------------------------------------------------------
+    def read(self, timeout: float = 5.0) -> Optional[bytes]:
+        """返回一帧 JPEG 字节；超时或进程退出返回 None。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            start = self._buf.find(b'\xff\xd8')
+            if start >= 0:
+                end = self._buf.find(b'\xff\xd9', start + 2)
+                if end >= 0:
+                    jpeg = bytes(self._buf[start:end + 2])
+                    del self._buf[:end + 2]
+                    self._frames += 1
+                    return jpeg
+            if self.proc.poll() is not None and not self._buf:
+                return None
+            chunk = self.proc.stdout.read(1 << 16)
+            if not chunk:
+                return None
+            self._buf += chunk
+            if len(self._buf) > (16 << 20):        # 连续拿不到帧头就别再涨了
+                self._buf.clear()
+        return None
+
+    def read_error(self) -> str:
+        """ffmpeg 的 stderr 尾巴（打不开设备时用）。"""
+        try:
+            if self.proc.stderr is None:
+                return ''
+            import os as _os
+            try:
+                _os.set_blocking(self.proc.stderr.fileno(), False)
+            except Exception:                             # noqa: BLE001
+                pass
+            text = self.proc.stderr.read() or b''
+            return text.decode('utf-8', 'replace').strip()[-300:]
+        except Exception:                                 # noqa: BLE001
+            return ''
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:                         # noqa: BLE001
+                    self.proc.kill()
+        except Exception:                                 # noqa: BLE001
+            pass
+        for stream in (self.proc.stdout, self.proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except Exception:                             # noqa: BLE001
+                pass
+
+
 class CameraCapture(threading.Thread):
-    """按目标帧率读 USB 摄像头：超出的帧丢弃，处理过的帧交给写库线程 + 界面。"""
+    """按目标帧率读 USB 摄像头：超出的帧丢弃，处理过的帧交给写盘线程 + 界面。"""
 
     def __init__(self, config: Dict[str, Any], writer: CameraWriter,
                  capture_factory: Any = None):
@@ -281,7 +515,14 @@ class CameraCapture(threading.Thread):
         self.fps = float(config.get('fps', DEFAULT_FPS))
         self.quality = int(config.get('quality', DEFAULT_QUALITY))
         self.camera = str(config.get('camera', 'usb0'))
-        self.warmup = int(config.get('warmup', 3))
+        # 采集通道：'auto'（ffmpeg 优先，失败回落 OpenCV）/ 'ffmpeg' / 'opencv'
+        self.pipe = str(config.get('pipe', 'auto') or 'auto').lower()
+        self.name = str(config.get('name', '') or '')
+        self.ffmpeg = str(config.get('ffmpeg', '') or '')
+        # 预热帧数：DSHOW 刚打开时前几帧常是黑的。原来写 3 帧，但 4K 摄像头
+        # 每次 read 在启动阶段要阻塞 ~2 秒（实测首帧 6 秒），3 帧就白等 4 秒。
+        # 1 帧足够躲过全黑帧，剩下的等画面自己稳定。
+        self.warmup = int(config.get('warmup', 1))
         self._capture_factory = capture_factory
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
@@ -290,8 +531,7 @@ class CameraCapture(threading.Thread):
         self.dropped = 0
         self.failures = 0
         self.connected = False
-        self.resolution = (self.width, self.height)     # 入库（编码）尺寸
-        self.native_resolution: Optional[Tuple[int, int]] = None   # 摄像头真实输出尺寸
+        self.resolution = (self.width, self.height)
         self._frame_times = []
         self.actual_fps = 0.0
         self.error = ''
@@ -309,33 +549,17 @@ class CameraCapture(threading.Thread):
                 'actual_fps': round(self.actual_fps, 1),
                 'connected': self.connected,
                 'resolution': '{}x{}'.format(*self.resolution),
-                'native_resolution': ('{}x{}'.format(*self.native_resolution)
-                                      if self.native_resolution else ''),
                 'errors': self.failures,
                 'error': self.error,
                 'written': self.writer.stats['written'],
+                'files': self.writer.stats['files'],
+                'video_frames': self.writer.stats['video_frames'],
                 'db_dropped': self.writer.stats['dropped'],
             }
 
     # ------------------------------------------------------------- 生命周期
     def stop(self) -> None:
         self._stop_event.set()
-
-    def set_target_fps(self, fps: float) -> None:
-        """运行时改目标帧率（界面改完立即生效，不需要重开视频流）。
-
-        只是改一个 float，读写都是原子操作；run() 里每帧重算 interval，
-        下一帧起就按新节拍走。改分辨率则必须重开（见 eye 之外的 resize 逻辑）。
-        """
-        fps = float(fps)
-        if fps > 0:
-            self.fps = fps
-
-    def set_quality(self, quality: int) -> None:
-        """运行时改 JPEG 质量，下一帧编码就生效。"""
-        quality = int(quality)
-        if 1 <= quality <= 100:
-            self.quality = quality
 
     def _open_capture(self):
         import cv2
@@ -350,49 +574,108 @@ class CameraCapture(threading.Thread):
             cap = cv2.VideoCapture(self.index, cv2.CAP_ANY)
         return cap
 
+    def _open_ffmpeg(self):
+        """用 ffmpeg 开流（要设备名，不认 index）。"""
+        name = self.name
+        if not name:
+            try:
+                from devices.camera_devices import list_cameras
+                items = list_cameras()
+                name = next((str(i.get('name') or '') for i in items
+                             if int(i.get('index', -1)) == self.index), '')
+            except Exception as exc:                      # noqa: BLE001
+                raise RuntimeError('查设备名失败：{}'.format(exc))
+        if not name:
+            raise RuntimeError('index={} 找不到对应设备名'.format(self.index))
+        self.name = name
+        return FfmpegJpegSource(name, self.width, self.height, self.fps,
+                                self.quality, self.ffmpeg)
+
+    def _size_of(self, jpeg):
+        """从 JPEG 里取一次尺寸（之后不再解码）。"""
+        import cv2
+        import numpy as np
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if img is None:
+            return (0, 0)
+        return (int(img.shape[1]), int(img.shape[0]))
+
     def run(self) -> None:
         import cv2
 
-        cap = self._open_capture()
-        if cap is None or not cap.isOpened():
-            self.error = '打不开摄像头 index={}'.format(self.index)
-            print('[摄像头] ' + self.error, flush=True)
-            return
-        # 只设分辨率，**不设 FPS**。
-        # 实测（Windows / DSHOW）每次 cap.set 都会销毁并重建整条视频流：
-        #   set(HEIGHT) ≈ 1.5s，set(FPS) ≈ 1.6s，而 FPS 对实际出帧没有任何影响
-        #   —— 摄像头原生就是 30fps，入库帧率由下面的 next_due 节拍丢弃控制。
-        # 删掉 set(FPS) 后，启动到首帧从 4.6s 降到 3.2s；分辨率必须保留，
-        # 否则摄像头按 480p 出流、再被 resize 放大到 720p，画面反而更糊。
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        # warmup 是为了让自动曝光/白平衡稳定下来，但它不是必须跑满 3 帧：
-        # 摄像头刚打开时头几帧可能各要 0.5 秒，跑满反而把首帧推迟 1.5 秒。
-        # 给个 1.2 秒的预算，到点就往下走 —— 画面质量由后续帧自然收敛。
-        warmup_deadline = time.monotonic() + 1.2
-        for _ in range(max(0, self.warmup)):
-            ok, frame = cap.read()
-            # 记下摄像头**真实**输出尺寸（resize 之前），和入库的目标尺寸区分开：
-            # set 被驱动忽略时，库里写的是目标尺寸，但画面其实是低分辨率放大出来的。
-            if ok and frame is not None and self.native_resolution is None:
-                self.native_resolution = (int(frame.shape[1]), int(frame.shape[0]))
-            if time.monotonic() >= warmup_deadline:
-                break
-        if self.native_resolution is None:
-            self.native_resolution = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                                     int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-        if self.writer is not None:
-            self.writer.native_resolution = self.native_resolution
-        print('[摄像头] 已打开 index={} 目标 {}x{}@{}fps，实际输出 {}x{}，入库 {}'.format(
-            self.index, self.width, self.height, self.fps,
-            self.native_resolution[0], self.native_resolution[1], self.writer.db_path),
-            flush=True)
+        t_open = time.monotonic()
+        print('[摄像头] 正在打开 index={}（首帧常要 1~8 秒）…'.format(self.index), flush=True)
+        source = None
+        cap = None
+        first_jpeg = b''
+        size = (0, 0)
 
+        # ① 先试 ffmpeg：它能绕开"驱动声明的低帧率"。实测某 USB 摄像头
+        #    OpenCV/DSHOW 只给 5fps，ffmpeg 同样参数能跑 29.8fps。
+        if self.pipe in ('auto', 'ffmpeg'):
+            try:
+                source = self._open_ffmpeg()
+                first_jpeg = source.read(8.0) or b''
+                if not first_jpeg:
+                    raise RuntimeError('8 秒内没有帧；' + (source.read_error() or ''))
+                size = self._size_of(first_jpeg)
+                print('[摄像头] ffmpeg 通道就绪：{}（{}x{}）'.format(
+                    self.name, size[0], size[1]), flush=True)
+            except Exception as exc:                      # noqa: BLE001
+                if source is not None:
+                    source.close()
+                    source = None
+                if self.pipe == 'ffmpeg':
+                    self.error = 'ffmpeg 采集失败：{}'.format(exc)
+                    print('[摄像头] ' + self.error, flush=True)
+                    return
+                print('[摄像头] ffmpeg 打不开（{}），改用 OpenCV'.format(exc), flush=True)
+
+        # ② OpenCV 兜底（老路径，行为不变）
+        if source is None:
+            cap = self._open_capture()
+            if cap is None or not cap.isOpened():
+                self.error = '打不开摄像头 index={}'.format(self.index)
+                print('[摄像头] ' + self.error, flush=True)
+                return
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            cap.set(cv2.CAP_PROP_FPS, self.fps)
+            for _ in range(max(0, self.warmup)):
+                cap.read()
+
+        where = ('图片存 {}'.format(self.writer.frames_dir) if self.writer.save_frames
+                 else '只存视频（不落逐帧图片）')
+        print('[摄像头] 已打开 index={} {}x{} 目标 {}fps，通道 {}，耗时 {:.1f}s，{}'.format(
+            self.index, size[0] or self.width, size[1] or self.height, self.fps,
+            'ffmpeg' if source is not None else 'opencv',
+            time.monotonic() - t_open, where), flush=True)
+
+        interval = 1.0 / self.fps if self.fps > 0 else 0.0
         next_due = time.monotonic()
+        pending = first_jpeg or None
         try:
             while not self._stop_event.is_set():
-                ok, frame = cap.read()
-                if not ok or frame is None:
+                if pending is not None:
+                    jpeg = pending
+                    pending = None
+                elif source is not None:
+                    jpeg = source.read(2.0) or b''
+                else:
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        jpeg = b''
+                    else:
+                        # 有些驱动不认 CAP_PROP_FRAME_WIDTH/HEIGHT，按配置再缩一次
+                        if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                            frame = cv2.resize(frame, (self.width, self.height),
+                                               interpolation=cv2.INTER_AREA)
+                        size = (int(frame.shape[1]), int(frame.shape[0]))
+                        ok2, buffer = cv2.imencode(
+                            '.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
+                        jpeg = bytes(buffer) if ok2 else b''
+
+                if not jpeg:
                     self.failures += 1
                     if self.failures >= 30:
                         self.error = '连续 30 次读不到帧'
@@ -400,34 +683,20 @@ class CameraCapture(threading.Thread):
                     time.sleep(0.05)
                     continue
                 self.failures = 0
-                captured_at = now_str()           # 采集时刻（编码之前），与 BLE 的到达时刻同一块系统时钟
+                if size == (0, 0):
+                    size = self._size_of(jpeg)
+                captured_at = now_str()      # 采集时刻，与 BLE 到达时刻同一块系统时钟
                 now = time.monotonic()
-                # 先判节拍、再 resize：摄像头比目标帧率快的时候，被丢掉的那一半帧
-                # 原来也要算一次 INTER_AREA 缩放，纯属白烧 CPU。
-                if now < next_due:
+                if now < next_due:           # 摄像头比目标帧率快 -> 丢帧
                     self.dropped += 1
                     continue
-                # 有些 USB 摄像头/驱动不认 CAP_PROP_FRAME_WIDTH/HEIGHT（实测 1080p 驱动忽略 640×480），
-                # 这里按配置尺寸再缩一次，保证入库分辨率与体积可控。
-                if (frame.shape[1] != self.width or frame.shape[0] != self.height):
-                    frame = cv2.resize(frame, (self.width, self.height),
-                                       interpolation=cv2.INTER_AREA)
-                # 固定节拍：按上次的预定时刻推进，而不是"从现在起再等 33ms"，
-                # 否则编码+入队耗时会被算进周期里（实测 60fps 源只能出 20fps）。
-                # interval 每帧重算：目标帧率可以运行时改（界面改完立即生效）。
-                interval = 1.0 / self.fps if self.fps > 0 else 0.0
                 next_due += interval
                 if now - next_due > interval:         # 卡顿太久，重新对齐，避免疯狂补帧
                     next_due = now + interval
-                ok, buffer = cv2.imencode('.jpg', frame,
-                                          [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
-                if not ok:
-                    continue
-                jpeg = bytes(buffer)
                 self.frame_index += 1
                 if not self.connected:
                     self.connected = True
-                    self.resolution = (int(frame.shape[1]), int(frame.shape[0]))
+                    self.resolution = size
                 stamp = captured_at
                 with self._lock:
                     self._latest = (jpeg, self.frame_index, stamp)
@@ -440,37 +709,46 @@ class CameraCapture(threading.Thread):
                         if span > 0:
                             self.actual_fps = (len(self._frame_times) - 1) / span
                 self.writer.submit((stamp, self.camera, self.frame_index,
-                                    int(frame.shape[1]), int(frame.shape[0]), jpeg))
+                                    size[0], size[1], jpeg))
         finally:
-            try:
-                cap.release()
-            except Exception:                             # noqa: BLE001
-                pass
+            if source is not None:
+                source.close()
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:                         # noqa: BLE001
+                    pass
             print('[摄像头] 采集结束，共 {} 帧（丢 {}）'.format(self.frame_index, self.dropped),
                   flush=True)
 
-
 class CameraService:
-    """采集 + 写库的生命周期封装（界面只跟这个对象打交道）。"""
+    """采集 + 落盘的生命周期封装（界面只跟这个对象打交道）。"""
 
     def __init__(self, config: Dict[str, Any], db_path: Optional[str] = None,
                  capture_factory: Any = None):
         self.config = dict(config)
         stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
         self.db_path = db_path or os.path.join(DATA_DIR, 'camera_{}.db'.format(stamp))
-        # 照片/视频目录从会话库路径推导（见 core/media_paths.py）。
-        # config['video']=False 时只拍照不录像。
-        self.frames_dir = media.frames_dir(self.db_path)
-        self.video_dir = media.video_dir(self.db_path) if self.config.get('video', True) else ''
-        width = int(self.config.get('width', DEFAULT_WIDTH))
-        height = int(self.config.get('height', DEFAULT_HEIGHT))
+        base = os.path.dirname(os.path.abspath(self.db_path))
+        # 同一秒内连开两次也不会撞目录
+        cam_dir = os.path.join(base, 'camera_{}'.format(stamp))
+        suffix = 1
+        while os.path.exists(cam_dir):
+            cam_dir = os.path.join(base, 'camera_{}_{:02d}'.format(stamp, suffix))
+            suffix += 1
+        self.cam_dir = cam_dir
+        self.frames_dir = os.path.join(cam_dir, 'frames')
+        self.video_path = os.path.join(cam_dir, 'video_{}.mp4'.format(stamp))
+
+        save_frames = bool(self.config.get('save_frames', True))
+        save_video = bool(self.config.get('save_video', True))
         self.writer = CameraWriter(self.db_path,
                                    camera=str(self.config.get('camera', 'usb0')),
                                    target_fps=float(self.config.get('fps', DEFAULT_FPS)),
                                    frames_dir=self.frames_dir,
-                                   video_dir=self.video_dir,
-                                   video_fps=float(self.config.get('video_fps', 15.0)),
-                                   frame_size=(width, height))
+                                   video_path=self.video_path,
+                                   save_frames=save_frames,
+                                   save_video=save_video)
         self.capture = CameraCapture(self.config, self.writer, capture_factory=capture_factory)
         self.started_at = 0.0
 
@@ -492,12 +770,36 @@ class CameraService:
             self.capture.join(3.0)
         self.writer.stop()
 
+    def switch_session(self, db_path: str, cam_dir: Optional[str] = None) -> str:
+        """运行中换会话：只换"存哪里"，采集线程不动。
+
+        db_path : 新的会话库（和心电/手环同一个文件）
+        cam_dir : 这次会话的图片/录像目录；不传就按新库同级的 camera_<时间戳>
+        """
+        stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+        base = os.path.dirname(os.path.abspath(db_path))
+        if cam_dir is None:
+            cam_dir = os.path.join(base, 'camera_{}'.format(stamp))
+            suffix = 1
+            while os.path.exists(cam_dir):
+                cam_dir = os.path.join(base, 'camera_{}_{:02d}'.format(stamp, suffix))
+                suffix += 1
+        self.db_path = db_path
+        self.cam_dir = cam_dir
+        self.frames_dir = os.path.join(cam_dir, 'frames')
+        self.video_path = os.path.join(cam_dir, 'video_{}.mp4'.format(stamp))
+        self.writer.switch_session(db_path, frames_dir=self.frames_dir,
+                                   video_path=self.video_path)
+        return cam_dir
+
     def latest_frame(self):
         return self.capture.latest_frame()
 
     def stats(self) -> Dict[str, Any]:
         stats = self.capture.stats()
         stats['db_path'] = self.db_path
+        stats['frames_dir'] = self.frames_dir if self.writer.save_frames else ''
+        stats['video_path'] = self.writer.stats.get('video', '')
         # WAL 模式下数据先落在 -wal 文件里，大小要把 WAL/SHM 一起算上
         total = 0
         for suffix in ('', '-wal', '-shm'):
@@ -505,46 +807,29 @@ class CameraService:
             if os.path.exists(path):
                 total += os.path.getsize(path)
         stats['db_size'] = total
-
-        # 照片 + 视频的体积**不能用 os.walk 现算**：界面每 40ms 调一次 stats()，
-        # 几万个文件遍历一次要上百毫秒，会把界面拖卡。照片用 FrameStore 的累计值，
-        # 视频只有一个文件、直接 getsize。
-        writer = self.writer
-        media_bytes = 0
-        frames = getattr(writer, 'frames', None)
-        if frames is not None:
-            media_bytes += frames.bytes
-        # 录像过程中 writer.stats 里的 video_* 还是空的（那是 close() 时才汇总的），
-        # 所以优先读 VideoRecorder 自己的实时统计，停录后才回落到 writer.stats。
-        recorder = getattr(writer, 'video', None)
-        live = recorder.stats if recorder is not None else None
-        if live is not None:
-            video_file = live.get('file') or ''
-            video_ok = bool(live.get('ok'))
-            video_error = live.get('error') or ''
-            video_frames = int(live.get('frames') or 0)
-        else:
-            video_file = writer.stats.get('video_file') or ''
-            video_ok = bool(writer.stats.get('video_ok'))
-            video_error = writer.stats.get('video_error') or ''
-            video_frames = int(writer.stats.get('video_frames') or 0)
-        if video_file and os.path.exists(video_file):
-            try:
-                media_bytes += os.path.getsize(video_file)
-            except OSError:
-                pass
-        stats['media_bytes'] = media_bytes
-        stats['total_bytes'] = total + media_bytes
-        stats['video_ok'] = video_ok
-        stats['video_file'] = video_file
-        stats['video_error'] = video_error
-        stats['video_frames'] = video_frames
+        frames_bytes = _dir_size(self.frames_dir) if self.writer.save_frames else 0
+        video_bytes = (os.path.getsize(stats['video_path'])
+                       if stats['video_path'] and os.path.exists(stats['video_path']) else 0)
+        stats['frames_bytes'] = frames_bytes
+        stats['video_bytes'] = video_bytes
+        stats['total_bytes'] = total + frames_bytes + video_bytes
         stats['elapsed'] = (time.time() - self.started_at) if self.started_at else 0.0
         return stats
 
 
+def _dir_size(path: str) -> int:
+    total = 0
+    try:
+        for entry in os.scandir(path):
+            if entry.is_file():
+                total += entry.stat().st_size
+    except OSError:
+        return total
+    return total
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description='USB 摄像头 30fps 采集入库')
+    parser = argparse.ArgumentParser(description='USB 摄像头采集（图片/视频存文件夹）')
     parser.add_argument('--index', type=int, default=0)
     parser.add_argument('--width', type=int, default=DEFAULT_WIDTH)
     parser.add_argument('--height', type=int, default=DEFAULT_HEIGHT)
@@ -552,18 +837,25 @@ def main() -> int:
     parser.add_argument('--quality', type=int, default=DEFAULT_QUALITY)
     parser.add_argument('--seconds', type=float, default=0, help='0 表示一直采到 Ctrl+C')
     parser.add_argument('--db', default=None)
+    parser.add_argument('--no-frames', action='store_true', help='只录像，不存逐帧图片')
+    parser.add_argument('--no-video', action='store_true', help='只存图片，不录像')
     args = parser.parse_args()
 
     service = CameraService({'index': args.index, 'width': args.width, 'height': args.height,
-                             'fps': args.fps, 'quality': args.quality}, db_path=args.db)
-    print('数据库：' + service.start())
+                             'fps': args.fps, 'quality': args.quality,
+                             'save_frames': not args.no_frames,
+                             'save_video': not args.no_video}, db_path=args.db)
+    print('索引库：' + service.start())
+    print('图片目录：' + service.frames_dir)
+    print('录像文件：' + service.video_path)
     first_frame_at = None
     try:
         while True:
             time.sleep(1)
             stats = service.stats()
-            print('帧 {frames} · 实测 {actual_fps} fps · 丢 {dropped} · 已入库 {written}'
-                  .format(**stats), flush=True)
+            print('帧 {frames} · 实测 {actual_fps} fps · 丢 {dropped} · 存图 {files} 张'
+                  ' · 录像 {video_frames} 帧 · 共 {total:.1f} MB'
+                  .format(total=stats['total_bytes'] / 1048576, **stats), flush=True)
             # 摄像头打开可能要几秒（DSHOW 预热），时长从"第一帧"开始算，别刚开就退出
             if first_frame_at is None and stats['frames'] > 0:
                 first_frame_at = time.time()

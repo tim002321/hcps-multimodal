@@ -112,21 +112,13 @@ class StatTile(QFrame):
         self.value.setStyleSheet(f'font-family: "Consolas"; font-size: {theme.pt(theme.FS_METRIC)};'
                                  f' font-weight: bold; color: {accent};')
         row.addWidget(self.value)
-        # 单位单独留一个引用：值可能是 N/A（比如人脸只框选时不做哈欠判定），
-        # 那时候"N/A 次"读起来别扭，需要能把单位一起隐藏。
-        self.unit_label = label(unit, 'StatUnit')
-        self.unit_label.setVisible(bool(unit))
-        row.addWidget(self.unit_label)
+        if unit:
+            row.addWidget(label(unit, 'StatUnit'))
         row.addStretch(1)
         layout.addLayout(row)
         self.note = label(note, 'StatLabelFaint')
         self.note.setVisible(bool(note))
         layout.addWidget(self.note)
-
-    def set_unit(self, unit: str) -> None:
-        """换单位；传空串即隐藏（值本身不是数量时用）。"""
-        self.unit_label.setText(unit)
-        self.unit_label.setVisible(bool(unit))
 
     def set_value(self, value: str, note: Optional[str] = None, accent: Optional[str] = None) -> None:
         self.value.setText(value)
@@ -222,7 +214,10 @@ class ChartPanel(QFrame):
         if name in self._curves:
             return
         color = color or self.COLORS[len(self._curves) % len(self.COLORS)]
-        self._curves[name] = self.plot.plot([], [], pen=pg.mkPen(color=color, width=width))
+        # connect='finite'：心电清理后伪迹段是 NaN，要在缺口处断线；
+        # 默认的 'all' 会把 NaN 连成一条横线，看起来像信号归零了
+        self._curves[name] = self.plot.plot([], [], connect='finite',
+                                            pen=pg.mkPen(color=color, width=width))
 
     def set_series(self, name: str, values: Sequence[float], sample_rate: float = 1.0,
                    color: Optional[str] = None, end_time: Optional[float] = None) -> None:
