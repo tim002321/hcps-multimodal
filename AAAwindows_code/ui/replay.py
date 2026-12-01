@@ -256,11 +256,18 @@ def _abs_frame_path(db_path: str, rel: Optional[str]) -> str:
 
 
 def find_session_video(db_path: str) -> Optional[Dict[str, Any]]:
-    """找这个会话录的 mp4。
+    """找这个会话录的 mp4，并算出**真实帧率**。
 
     2026-12 起默认不再逐帧存 JPEG，库里也就没有 camera_frames，回放画面只能
-    从 mp4 出。返回 {'path': 绝对路径, 'start': 起录时间(epoch), 'fps': 目标帧率}；
-    老库（只有逐帧索引）或没开录像时返回 None。
+    从 mp4 出。
+
+    为什么要算真实帧率：mp4 是按目标帧率（30）写的，但实际采集帧率往往低一点
+    （掉帧、写盘慢）。实测 14 段会话，视频时长比墙钟短 2~12 秒，长得越久差越多。
+    所以库里记了视频首帧/末帧的绝对时间，回放按 `帧数 / (末-首)` 折算，
+    这样"回放到第 90 秒"取到的就是第 90 秒的画面。老库没有这两列，只能退回
+    目标帧率（会有几分钟的漂移）。
+
+    返回 {'path', 'start', 'fps', 'frames', 'span', 'drift'}；没有视频返回 None。
     """
     if not os.path.exists(db_path):
         return None
@@ -268,21 +275,36 @@ def find_session_video(db_path: str) -> Optional[Dict[str, Any]]:
     try:
         if 'camera_sessions' not in _tables(conn):
             return None
-        row = conn.execute(
-            "SELECT started_at, target_fps, video FROM camera_sessions"
-            " WHERE video IS NOT NULL AND video != '' ORDER BY id DESC LIMIT 1").fetchone()
+        cols = {row[1] for row in conn.execute('PRAGMA table_info("camera_sessions")')}
+        has_span = 'video_started_at' in cols and 'video_ended_at' in cols
+        sql = ('SELECT started_at, target_fps, video, video_frames'
+               + (', video_started_at, video_ended_at' if has_span else ', NULL, NULL')
+               + " FROM camera_sessions WHERE video IS NOT NULL AND video != ''"
+                 ' ORDER BY id DESC LIMIT 1')
+        row = conn.execute(sql).fetchone()
     except sqlite3.Error:
         return None
     finally:
         conn.close()
     if not row:
         return None
-    started_at, fps, rel = row
+
+    started_at, target_fps, rel, frames, v_start, v_end = row
     path = _abs_frame_path(db_path, rel)
     if not path or not os.path.exists(path):
         return None
-    return {'path': path, 'start': _to_epoch(started_at or ''),
-            'fps': float(fps or 30.0)}
+
+    # 起点优先用视频首帧时间（比"会话开始"准），没有就退回会话开始
+    start = _to_epoch(v_start or started_at or '')
+    fps = float(target_fps or 30.0)
+    span = 0.0
+    if v_start and v_end:
+        span = _to_epoch(v_end) - _to_epoch(v_start)
+        if span > 0 and frames:
+            fps = float(frames) / span        # 真实帧率
+    return {'path': path, 'start': start, 'fps': fps,
+            'frames': int(frames or 0), 'span': span,
+            'drift': (span - float(frames) / float(target_fps or 30.0)) if span and frames else 0.0}
 
 
 class VideoTrack:

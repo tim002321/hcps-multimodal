@@ -2484,7 +2484,11 @@ class MonitorWindow(QMainWindow):
             info = find_session_video(path)
             if info:
                 self.video_track = VideoTrack(info['path'], info['start'], info['fps'])
-                print('[回放] 视频 {}'.format(info['path']), flush=True)
+                print('[回放] 视频 {} · {:.1f} fps{}'.format(
+                    os.path.basename(info['path']), info['fps'],
+                    '' if not info.get('span') else
+                    '（真实帧率，漂移已校正 {:.1f}s）'.format(-info.get('drift', 0.0))),
+                    flush=True)
         except Exception as exc:                          # noqa: BLE001
             print('[回放] 视频不可用：{}'.format(exc), flush=True)
         page = getattr(self, 'status_page', None)

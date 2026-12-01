@@ -78,14 +78,20 @@ DDL = [
            frame_count INTEGER DEFAULT 0,
            dir TEXT,
            video TEXT,
-           video_frames INTEGER DEFAULT 0
+           video_frames INTEGER DEFAULT 0,
+           video_started_at TEXT,
+           video_ended_at TEXT
        )""",
 ]
 
 # 老库升级：camera_frames 少了 file 列，camera_sessions 少了三列
 MIGRATE_COLUMNS = {
     'camera_frames': [('file', 'TEXT')],
-    'camera_sessions': [('dir', 'TEXT'), ('video', 'TEXT'), ('video_frames', 'INTEGER')],
+    'camera_sessions': [('dir', 'TEXT'), ('video', 'TEXT'), ('video_frames', 'INTEGER'),
+                        # 视频首帧/末帧的绝对时间。mp4 按目标帧率写，实际采集
+                        # 帧率往往低一些，视频时长会比墙钟短几分钟；回放要按
+                        # 「帧数/(末-首)」算真实帧率才对得上时间轴。
+                        ('video_started_at', 'TEXT'), ('video_ended_at', 'TEXT')],
 }
 
 
@@ -159,9 +165,12 @@ class CameraWriter(threading.Thread):
         self.session_id: Optional[int] = None
         self.conn: Optional[sqlite3.Connection] = None
         self.video = None                # 当前会话的 mp4 写入器（换会话时 release）
-        # 换会请求：采集线程只往队列塞帧，切换由本线程在批次边界执行
+        # 换会话请求：采集线程只往队列塞帧，切换由本线程在批次边界执行
         self._pending_switch: Optional[dict] = None
         self._switch_lock = threading.Lock()
+        # 视频首帧/末帧的绝对时间（回放按它折算真实帧率）
+        self._video_first_stamp = ''
+        self._video_last_stamp = ''
 
     # ------------------------------------------------------------- 会话切换
     def switch_session(self, db_path: str, frames_dir: Optional[str] = None,
@@ -203,6 +212,8 @@ class CameraWriter(threading.Thread):
         # 新会话的统计从 0 起（对外"这场采到多少"的语义就是单个会话）
         self.stats.update({'written': 0, 'files': 0, 'video_frames': 0,
                            'video': '', 'dropped': 0, 'errors': 0})
+        self._video_first_stamp = ''
+        self._video_last_stamp = ''
         self._video_failed = False
 
     def _open_session(self) -> None:
@@ -236,10 +247,12 @@ class CameraWriter(threading.Thread):
         if self.conn is not None:
             try:
                 self.conn.execute(
-                    'UPDATE camera_sessions SET ended_at=?, frame_count=?, video_frames=?, video=?'
-                    ' WHERE id=?',
+                    'UPDATE camera_sessions SET ended_at=?, frame_count=?, video_frames=?, video=?,'
+                    ' video_started_at=?, video_ended_at=? WHERE id=?',
                     (now_str(), self.stats['written'], self.stats['video_frames'],
                      self._rel(self.stats['video']) if self.stats['video'] else '',
+                     self._video_first_stamp or None,
+                     self._video_last_stamp or None,
                      self.session_id))
                 self.conn.commit()
             except Exception as exc:                      # noqa: BLE001
@@ -306,6 +319,12 @@ class CameraWriter(threading.Thread):
                     try:
                         video.write(frame)
                         self.stats['video_frames'] += 1
+                        # 记首末帧的绝对时间：mp4 是按目标帧率写的，实际采集
+                        # 帧率更低（掉帧），所以视频时长比墙钟短——回放要用
+                        # 「帧数/(末-首)」折算真实帧率，否则越到后面错得越多。
+                        if not self._video_first_stamp:
+                            self._video_first_stamp = stamp
+                        self._video_last_stamp = stamp
                     except Exception as exc:          # noqa: BLE001
                         self.stats['errors'] += 1
                         print('[摄像头] 写视频失败：{}'.format(exc), flush=True)
