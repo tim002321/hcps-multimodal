@@ -61,13 +61,17 @@ for module in ('ultralytics', 'onnxruntime', 'torchvision', 'mediapipe'):
     except Exception as exc:                                  # noqa: BLE001
         print('[spec] collect_all({}) 失败：{}'.format(module, exc))
 
-# eye_tool 的眼动管线：与 AAAwindows_code 同级，不在 site-packages 里，
-# 靠 pathex 让分析器找得到；源码随包打进去（约 120 KB，模型另算）
+# eye_tool 的眼动管线：与 AAAwindows_code 同级，不在 site-packages 里。
+# 必须先把目录塞进 sys.path 再 collect_submodules，否则分析器找不到，
+# 返回空列表（这里不报错，只是打包后 import eyetool 失败）。
 _eye_tool = os.path.join(ROOT, 'eye_tool')
 if os.path.isdir(os.path.join(_eye_tool, 'eyetool')):
+    if _eye_tool not in sys.path:
+        sys.path.insert(0, _eye_tool)
     datas.append((os.path.join(_eye_tool, 'eyetool'), 'eyetool'))
-    for name in collect_submodules('eyetool'):
-        hiddenimports.append(name)
+    _eye_mods = collect_submodules('eyetool')
+    hiddenimports += _eye_mods
+    print('[spec] eyetool 子模块 %d 个' % len(_eye_mods))
 else:
     print('[spec] 没找到 eye_tool/eyetool，眼动分析在 exe 里不可用')
 
