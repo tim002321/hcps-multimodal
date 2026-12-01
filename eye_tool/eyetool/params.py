@@ -120,15 +120,66 @@ def probe_resolutions(ffmpeg: str, device: str, timeout: float = 12.0) -> list:
     return items
 
 
+# 值得出现在下拉里的标准档位（大 → 小）。其余（960×540、848×480、352×288…）
+# 是设备能力的中间产物，对眼动没有意义，列出来只会让人挑花眼。
+STANDARD_SIZES = ((3840, 2160), (2560, 1440), (1920, 1080), (1280, 720))
+
+
+def recommend_mode(modes, min_fps: float = 15.0):
+    """这台设备「能跑到」的最高一档：像素最多、且帧率不低于 min_fps。
+
+    帧率下限是必要的：有些设备最高分辨率只有 5~10 fps，选上去等于不能测眨眼
+    （眨眼 100 ms，10 fps 只落 1 帧）。
+    """
+    usable = [m for m in (modes or []) if float(m.get('fps') or 0) >= min_fps]
+    if not usable:
+        usable = list(modes or [])
+    if not usable:
+        return None
+    return max(usable, key=lambda m: int(m['width']) * int(m['height']))
+
+
+def pick_display_modes(modes, min_fps: float = 15.0, limit: int = 4):
+    """探测结果 → 下拉里真正要显示的几档（最多 limit 项）。
+
+    规则：设备能跑的最高档 + 标准档（4K/1440p/1080p/720p）里它支持的。
+    * 内置摄像头（最高 1280×720）→ 只剩 1 项，不会再出现 8 行
+    * 4K 相机 → 3840×2160 / 2560×1440 / 1920×1080 三档
+    """
+    usable = [m for m in (modes or []) if float(m.get('fps') or 0) >= min_fps]
+    if not usable:
+        usable = list(modes or [])
+    if not usable:
+        return []
+
+    keep = {}
+    best = recommend_mode(usable, min_fps=0)
+    if best:
+        keep[(int(best['width']), int(best['height']))] = best
+    for width, height in STANDARD_SIZES:
+        for mode in usable:
+            if (int(mode['width']), int(mode['height'])) == (width, height):
+                keep[(width, height)] = mode
+                break
+
+    out = sorted(keep.values(),
+                 key=lambda m: int(m['width']) * int(m['height']), reverse=True)
+    return out[:limit]
+
+
+
 @dataclass
 class CaptureParams:
     # 这台 4K 自动对焦相机的实测能力（ffmpeg -list_options）：
     #   1920x1080@30 / 2304x1296@30 / 2560x1440@30 / 2688x1512@30 /
     #   3840x2160@30 / 3840x2880@30，MJPG；YUYV 只到 640x480@30、800x600@20。
     # 驱动虽报了 1080p60，实际只交付 30 fps，所以按 30 配。
+    # 默认值只是兜底：真实分辨率由 probe_resolutions + pick_display_modes 探出来。
+    # 之前默认写 3840×2160，插着内置摄像头时每次启动都先报一句"3840×2160 不被
+    # 支持，已改为 1280×720"，看着像出错。默认改成最常见的一档，避免误报。
     device: str = '4K AutoFocus Webcam'
-    width: int = 3840
-    height: int = 2160
+    width: int = 1280
+    height: int = 720
     fps: int = 30
     auto_device: bool = True            # 配置的设备不在时自动挑第一个可用摄像头
     # 管道格式：

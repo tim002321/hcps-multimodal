@@ -39,25 +39,56 @@ SIZES = ((3840, 2160), (2560, 1440), (1920, 1080), (1280, 720))
 
 
 def load_prefs():
-    """上次选的摄像头与分辨率：{'device': .., 'width': .., 'height': ..}。"""
+    """上次选的摄像头与分辨率。
+
+    结构：{'device': 名字, 'sizes': {设备名: [w, h]}, 'width': .., 'height': ..}
+    `sizes` 按设备分开记——换回原来那台时还记得它上次用哪一档；
+    顶层 width/height 保留给旧版本读，兼容没升级的文件。
+    """
     try:
         import json
         with open(PREFS_PATH, 'r', encoding='utf-8') as fh:
             data = json.load(fh)
         if isinstance(data, dict):
+            if not isinstance(data.get('sizes'), dict):
+                data['sizes'] = {}
             return data
     except Exception:                                      # noqa: BLE001
         pass
     return {}
 
 
+def size_for(prefs, device):
+    """某台设备上次用的分辨率，没有就返回 None。"""
+    if not prefs:
+        return None
+    sizes = prefs.get('sizes') or {}
+    hit = sizes.get(device)
+    if isinstance(hit, (list, tuple)) and len(hit) == 2:
+        try:
+            return int(hit[0]), int(hit[1])
+        except (TypeError, ValueError):
+            return None
+    # 旧格式：全局 width/height，只有当设备也对得上时才算数
+    if prefs.get('device') == device and prefs.get('width'):
+        try:
+            return int(prefs['width']), int(prefs['height'])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 def save_prefs(device, width, height):
     try:
         import json
+        data = load_prefs()
+        data['device'] = device
+        sizes = data.setdefault('sizes', {})
+        sizes[device] = [int(width), int(height)]
+        data['width'], data['height'] = int(width), int(height)
         os.makedirs(os.path.dirname(PREFS_PATH), exist_ok=True)
         with open(PREFS_PATH, 'w', encoding='utf-8') as fh:
-            json.dump({'device': device, 'width': int(width), 'height': int(height)},
-                      fh, ensure_ascii=False, indent=2)
+            json.dump(data, fh, ensure_ascii=False, indent=2)
     except Exception:                                      # noqa: BLE001 - 记不住不影响采集
         pass
 
@@ -382,14 +413,15 @@ class Window(QtWidgets.QMainWindow):
         self._devices = []
         self._scan_thread = None
         self._size_thread = None
-        self._size_modes = []            # 当前设备探测到的模式
+        self._size_modes = []            # 当前设备探测到的模式（已精简）
+        self._all_modes = []             # 探测到的全部模式（tooltip 用）
         self._modes_cache = {}           # 设备名 → 模式列表，避免反复探测
         self._sizes_ready = False
         # 先按当前参数占位，扫描结果回来再按设备实际能力重填
         self.combo_device.blockSignals(True)
         self.combo_device.addItem(self.params.capture.device, self.params.capture.device)
         self.combo_device.blockSignals(False)
-        self._build_size_combo([{'width': w, 'height': h, 'fps': 0} for w, h in SIZES])
+        self._build_size_combo([])       # 空白 → 先显示常用档，探测回来再收敛
         QtCore.QTimer.singleShot(150, self.scan_devices)
 
         self.btn_start.clicked.connect(self.toggle)
@@ -446,14 +478,13 @@ class Window(QtWidgets.QMainWindow):
             return
         self.params.capture.device = str(name)
         # 分辨率候选跟着设备走：换了设备就重新问这台支持哪些模式，
-        # 不再用写死的 4 档（内置摄像头根本没有 4K，列出来只会误导）
+        # 探测回来再决定用哪一档（此刻还不知道新设备支持什么，先别存偏好）
         self._refresh_sizes(str(name))
-        save_prefs(name, self.params.capture.width, self.params.capture.height)
         self._schedule_restart()
 
     def on_size_changed(self, _row):
         data = self.combo_size.currentData()
-        if not data:
+        if not data or not isinstance(data, (tuple, list)):
             return
         self.params.capture.width, self.params.capture.height = int(data[0]), int(data[1])
         save_prefs(self.params.capture.device, *data)
@@ -487,33 +518,66 @@ class Window(QtWidgets.QMainWindow):
             self.status.setText('「%s」的分辨率探测失败，先列出常用档位' % device)
 
     def _build_size_combo(self, modes):
-        """用探测结果重填下拉，并尽量保住当前分辨率。
+        """用探测结果重填下拉：只列常用档，自动选中这台能跑的最高一档。
 
-        当前值不在列表里时选**面积最接近**的那档，而不是默默跳到 4K 或 480p。
+        之前把探测到的每一档都塞进下拉（内置摄像头 8 条：1280×720 / 960×540 /
+        848×480 / 640×480 / 640×360 / 352×288 / 320×240 / 320×180），
+        320×180 这种对测眨眼毫无意义。现在只留「最高档 + 标准档」，
+        内置摄像头就一条，4K 相机三条。
         """
-        self._size_modes = list(modes or [])
-        want = (int(self.params.capture.width), int(self.params.capture.height))
+        from eyetool.params import pick_display_modes
+
+        all_modes = list(modes or [])
+        if all_modes:
+            display = pick_display_modes(all_modes)
+        else:                                   # 探测失败：退回常用档
+            display = [{'width': w, 'height': h, 'fps': 0} for w, h in SIZES]
+        self._size_modes = display
+        self._all_modes = all_modes
+
         combo = self.combo_size
         combo.blockSignals(True)
         combo.clear()
-        for mode in self._size_modes:
+        top = (int(display[0]['width']), int(display[0]['height'])) if display else None
+        for mode in display:
             w, h = int(mode['width']), int(mode['height'])
             fps = float(mode.get('fps') or 0)
             text = '%d×%d' % (w, h) + (' @%.0f' % fps if fps else '')
+            if (w, h) == top and len(display) > 1:
+                text += '（最高）'
             combo.addItem(text, (w, h))
-        index = combo.findData(want)
-        if index < 0 and self._size_modes:
-            target = want[0] * want[1]
-            index = min(range(len(self._size_modes)),
-                        key=lambda i: abs(int(self._size_modes[i]['width'])
-                                          * int(self._size_modes[i]['height']) - target))
-            pick = (int(self._size_modes[index]['width']),
-                    int(self._size_modes[index]['height']))
-            self.params.capture.width, self.params.capture.height = pick
-            self.status.setText('当前分辨率 %d×%d 不被支持，已改为 %d×%d'
-                                % (want[0], want[1], pick[0], pick[1]))
-        combo.setCurrentIndex(index if index >= 0 else 0)
+
+        # 选哪一档：当前参数 → 这台设备上次用的 → 最高档
+        want = (int(self.params.capture.width), int(self.params.capture.height))
+        remembered = size_for(load_prefs(), self.params.capture.device)
+        index = -1
+        for cand in (want, remembered):
+            if not cand:
+                continue
+            index = combo.findData((int(cand[0]), int(cand[1])))
+            if index >= 0:
+                break
+        changed = False
+        if index < 0:
+            index = 0
+            if display:
+                pick = (int(display[0]['width']), int(display[0]['height']))
+                changed = pick != want
+                self.params.capture.width, self.params.capture.height = pick
+        combo.setCurrentIndex(max(0, index))
         combo.blockSignals(False)
+
+        if all_modes:
+            combo.setToolTip('这台摄像头支持 %d 档，下拉只列常用的：\n%s' % (
+                len(all_modes),
+                ' / '.join('%d×%d' % (m['width'], m['height']) for m in all_modes)))
+        if changed:
+            # 陈述，不是报错：原来写「3840×2160 不被支持」看着像出故障
+            self.status.setText('分辨率按这台设备自动定为 %d×%d'
+                                % (self.params.capture.width, self.params.capture.height))
+        if display:
+            save_prefs(self.params.capture.device,
+                       self.params.capture.width, self.params.capture.height)
 
     def _sync_size_combo(self):
         """把下拉对齐到当前参数（候选来自最近一次探测结果）。"""
@@ -805,13 +869,10 @@ def main():
     if prefs:
         if prefs.get('device'):
             params.capture.device = str(prefs['device'])
-        try:
-            if prefs.get('width'):
-                params.capture.width = int(prefs['width'])
-            if prefs.get('height'):
-                params.capture.height = int(prefs['height'])
-        except (TypeError, ValueError):
-            pass
+        # 分辨率按设备取：换了设备不该沿用上一台的那一档
+        size = size_for(prefs, params.capture.device)
+        if size:
+            params.capture.width, params.capture.height = size
     if args.device:
         params.capture.device = args.device
     if args.width:

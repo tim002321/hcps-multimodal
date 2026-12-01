@@ -211,6 +211,69 @@ def probe_resolutions(device: str, timeout: float = 12.0) -> List[Dict[str, obje
     return items
 
 
+# 放在下拉里的标准档位（大 → 小）。960×540 / 848×480 / 352×288 这类中间产物
+# 不列：采集页要的是"能用的几档"，不是设备能力清单。
+STANDARD_SIZES = ((3840, 2160), (2560, 1440), (1920, 1080), (1280, 720))
+
+
+def recommend_mode(modes: List[Dict[str, object]], min_fps: float = 15.0):
+    """设备能跑到的最优一档：像素最多且帧率 ≥ min_fps（低帧率撑不住哈欠检测）。"""
+    usable = [m for m in (modes or []) if float(m.get('fps') or 0) >= min_fps]
+    if not usable:
+        usable = list(modes or [])
+    if not usable:
+        return None
+    return max(usable, key=lambda m: int(m['width']) * int(m['height']))
+
+
+def pick_display_modes(modes: List[Dict[str, object]], keep=None,
+                       min_fps: float = 15.0, limit: int = 4) -> List[Dict[str, object]]:
+    """探测结果 → 下拉里真正要显示的几档。
+
+    与 eye_tool 那版不同：这里**必须保留当前档**（keep）。采集页默认 640×480
+    是有意的——帧小、一场 100 分钟的图少一半；不能因为探测到 720p 就自动升上去。
+
+    规则：最高档 + 标准档（4K/1440p/1080p/720p）+ 当前档，最多 limit 项。
+    """
+    usable = [m for m in (modes or []) if float(m.get('fps') or 0) >= min_fps]
+    if not usable:
+        usable = list(modes or [])
+    if not usable:
+        return []
+
+    picked = {}
+    best = recommend_mode(usable, min_fps=0)
+    if best:
+        picked[(int(best['width']), int(best['height']))] = best
+    wanted = set(STANDARD_SIZES)
+    if keep:
+        try:
+            wanted.add((int(keep[0]), int(keep[1])))
+        except (TypeError, ValueError, IndexError):
+            pass
+    for size in wanted:
+        for mode in usable:
+            if (int(mode['width']), int(mode['height'])) == size:
+                picked[size] = mode
+                break
+
+    out = sorted(picked.values(),
+                 key=lambda m: int(m['width']) * int(m['height']), reverse=True)
+    if keep and len(out) > limit:
+        target = None
+        try:
+            target = (int(keep[0]), int(keep[1]))
+        except (TypeError, ValueError, IndexError):
+            target = None
+        if target and all((int(m['width']), int(m['height'])) != target for m in out[:limit]):
+            for mode in out[limit:]:
+                if (int(mode['width']), int(mode['height'])) == target:
+                    out = out[:limit - 1] + [mode]
+                    break
+    return out[:limit]
+
+
+
 def backend_of(items: List[Dict[str, object]], index: int, default: str = 'dshow') -> str:
     """这台设备是用哪个后端探到的：dshow / msmf。
 

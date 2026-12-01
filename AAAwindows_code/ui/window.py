@@ -1564,24 +1564,34 @@ class CameraPage(BasePage):
     def _on_sizes(self, modes: List[Dict[str, Any]]) -> None:
         if not modes:
             return                       # 探测失败保持原样，不打扰用户
-        self._size_modes = list(modes)
-        want = self.size_combo.currentData() or (640, 480)
+        from devices.camera_devices import pick_display_modes
+        want = tuple(self.size_combo.currentData() or (640, 480))
+        # 只列"最高档 + 标准档 + 当前档"：内置摄像头原来会填 8 条
+        # （1280×720/960×540/848×480/640×480/640×360/352×288/320×240/320×180），
+        # 采集页不需要设备能力清单。当前档一律保留，不能因为探测到 720p
+        # 就把默认的 640×480 顶掉（那是为了控制图片体积刻意选的）。
+        display = pick_display_modes(modes, keep=want)
+        self._size_modes = list(display)
         self.size_combo.blockSignals(True)
         self.size_combo.clear()
-        for mode in self._size_modes:
+        for mode in display:
             w, h = int(mode['width']), int(mode['height'])
             fps = float(mode.get('fps') or 0)
-            self.size_combo.addItem('{}×{}'.format(w, h) + (' @{:.0f}'.format(fps) if fps else ''),
-                                    (w, h))
-        index = self.size_combo.findData(tuple(want))
+            text = '{}×{}'.format(w, h) + (' @{:.0f}'.format(fps) if fps else '')
+            if (w, h) == (int(display[0]['width']), int(display[0]['height'])) and len(display) > 1:
+                text += '（最高）'
+            self.size_combo.addItem(text, (w, h))
+        index = self.size_combo.findData(want)
         if index < 0:
-            # 原来那档不被支持，选面积最接近的，而不是默默跳到最高或最低
+            # 当前档这台设备确实不支持：选面积最接近的，而不是跳到最高或最低
             target = int(want[0]) * int(want[1])
-            index = min(range(len(self._size_modes)),
-                        key=lambda i: abs(int(self._size_modes[i]['width'])
-                                          * int(self._size_modes[i]['height']) - target))
+            index = min(range(len(display)),
+                        key=lambda i: abs(int(display[i]['width'])
+                                          * int(display[i]['height']) - target))
         self.size_combo.setCurrentIndex(index)
         self.size_combo.blockSignals(False)
+        self.size_combo.setToolTip('这台摄像头支持 %d 档，下拉只列常用的：\n%s' % (
+            len(modes), ' / '.join('{}×{}'.format(m['width'], m['height']) for m in modes)))
 
     def _on_device_changed(self, row: int, quiet: bool = False) -> None:
         index = self._selected_index()
