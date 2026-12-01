@@ -65,6 +65,49 @@ class EyePipeline:
                 print('[眼动] 哈欠模型不可用，只做眼动：{}'.format(str(exc)[:140]),
                       flush=True)
 
+    def reset(self):
+        """清掉一场采集的累计状态，供复用同一个实例再跑一场。
+
+        检测器（SCRFD）和虹膜（FaceMesh）是重对象，销毁重建会让 onnxruntime
+        与 CUDA 反复建线程池——实测每重建一次进程线程 +16、内存 +17 MB，
+        而 gc 只回收得掉 7 个线程，反复启停采集会一路涨上去。
+        这里只重建轻量的状态机，模型对象原地留着。
+        """
+        params = self.p
+        self.blink = BlinkDetector(min_duration_ms=params.blink.min_duration_ms,
+                                   max_duration_ms=params.blink.max_duration_ms,
+                                   merge_gap_ms=params.blink.merge_gap_ms)
+        self.metrics = EyeMetrics(closed_ratio=params.blink.close_ratio)
+        self._last_center = {'eye_a': None, 'eye_b': None}
+        self._last_face = None
+        self._last_d = {'eye_a': None, 'eye_b': None}
+        self._missing_run = 0
+        self._closed_run = 0
+        self._master = None
+        self._master_miss = 0
+        self._w_hist = []
+        self._d_hist = []
+        self._open_hist = []
+        self._open_recent = []
+        self._eyes_closed = False
+        self._n = 0
+        # 哈欠状态机同理：模型留着，判定状态清零
+        self._yawn_snap = None
+        self._yawn_mar = 0.0
+        self._last_yawn_t = -1e9
+        if self._yawn_detector is not None:
+            try:
+                self._yawn_detector = YawnDetector(params.yawn)
+            except Exception:                             # noqa: BLE001
+                pass
+        # 虹膜跟踪器的平滑历史也要清，否则新一场的瞳孔从上一场的值开始收敛
+        iris = self.iris
+        if iris is not None and hasattr(iris, 'reset'):
+            try:
+                iris.reset()
+            except Exception:                             # noqa: BLE001
+                pass
+
     def _finish_yawn(self, res, frame, face, t, landmarks=None):
         """在已有的脸框上顺带判一次哈欠（默认 0.15 秒一次）。
 

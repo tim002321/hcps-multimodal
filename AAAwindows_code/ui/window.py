@@ -968,10 +968,24 @@ class StatusPage(BasePage):
             position, total, fraction = player.progress()
             self.play_cursor.setPos(fraction * max(self._tl_duration, 0.001))
             self.replay_info.setText('正在回放 · 第 {}/{} 包'.format(position + 1, total))
-        elif player is not None:
+        elif player is not None and getattr(player, 'packets', None):
+            # 有包、线程也结束了 -> 真的播完
             self.window_ref.stop_replay()
             self.play_cursor.setPos(max(self._tl_duration, 0.001))
             self.replay_info.setText('回放结束')
+        elif player is not None:
+            # 线程不在跑但这条会话**没有传感器包**（只接了摄像头）。
+            # 这时播放线程是空转立即退出的，画面全靠视频轨自己的时钟。
+            # 原来这里不区分，一律 stop_replay()，结果只接摄像头的会话
+            # 每次 tick 都把视频轨关掉，回放页永远黑屏。
+            track = getattr(self.window_ref, 'video_track', None)
+            if track is not None and getattr(track, 'ok', False):
+                if '视频' not in self.replay_info.text():
+                    self.replay_info.setText('播放视频（这条会话没有传感器数据）')
+            else:
+                self.window_ref.stop_replay()
+                self.play_cursor.setPos(max(self._tl_duration, 0.001))
+                self.replay_info.setText('回放结束')
 
 
 class PlaybackPage(BasePage):
@@ -1315,11 +1329,17 @@ class PlaybackPage(BasePage):
         if not frame:
             return
         jpeg, index, _stamp = frame
+        if not jpeg:
+            # 老库的 camera_frames 里有 jpeg 为空、file 也为空的行（2026-12 之前
+            # 采的那批，图已不落盘只剩索引）。喂空 buffer 给 imdecode 会抛
+            # cv2.error，在 Qt 槽里每帧刷一次 traceback，画面还是一片黑。
+            return
         now = time.time()
         if index == getattr(self, '_camera_index', None) and \
                 now - getattr(self, '_camera_at', 0.0) < 0.15:
             return
-        image = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        buffer = np.frombuffer(jpeg, np.uint8)
+        image = cv2.imdecode(buffer, cv2.IMREAD_COLOR) if buffer.size else None
         if image is None:
             return
         self._camera_index = index
@@ -2098,6 +2118,8 @@ class MonitorWindow(QMainWindow):
         # 但算法来自 eye_tool（SCRFD + MediaPipe FaceMesh 虹膜锚定）
         self.eye_state = EyeSnapshot()
         self.eye_worker: Optional[EyeWorker] = None
+        # 跨启停复用的眼动管线（见 stop_eye_worker 的说明）
+        self._eye_pipe = None
         self.eye_wanted: Optional[bool] = None
         # 回放页「进入分析」时把「哪个库、哪一段」放这里，分析页自己去取
         self.review_selection: Optional[Dict[str, Any]] = None
@@ -2723,8 +2745,11 @@ class MonitorWindow(QMainWindow):
         # 实测算法 13.2 ms/帧（720p，76 fps 上限），帧源 30 fps 时占用约 40%，
         # 之前设 0.05（20Hz）反而成了瓶颈——眨眼只有 100~400 ms，
         # 20Hz 时 100 ms 的眨眼只落 2 帧，容易漏。
+        # pipe=上一场留下的管线：只 reset 状态，不重建模型。重建一次会让
+        # onnxruntime/CUDA 留下 16 个线程和 17 MB，gc 回收不掉（见 stop_eye_worker）。
         worker = EyeWorker(self.camera_service, sink=self._write_eye_sample,
-                           interval=0.01, provider='auto')
+                           interval=0.01, provider='auto',
+                           pipe=getattr(self, '_eye_pipe', None))
         self.eye_worker = worker
         worker.start()
         print('[眼动] 推理线程已启动', flush=True)
@@ -2734,6 +2759,11 @@ class MonitorWindow(QMainWindow):
         worker, self.eye_worker = self.eye_worker, None
         if worker is not None:
             worker.stop()
+            # 把管线留下来给下一次复用。销毁重建会让 onnxruntime + CUDA
+            # 留下线程池（实测每次 +16 线程 / +17 MB，gc 只回收 7 个），
+            # 现场一天换几十次人就会累积到几百线程、一两 G 内存。
+            if getattr(worker, 'pipe', None) is not None:
+                self._eye_pipe = worker.pipe
         self.eye_state = EyeSnapshot()
 
     def set_eye_enabled(self, enabled: bool) -> bool:

@@ -78,12 +78,16 @@ class EyeWorker(threading.Thread):
     """摄像头帧 → 眼动指标。daemon 线程，随采集启停。"""
 
     def __init__(self, camera, sink=None, table: str = 'eye_data',
-                 interval: float = 0.1, provider: str = 'auto') -> None:
+                 interval: float = 0.1, provider: str = 'auto',
+                 pipe=None) -> None:
         """camera  : CameraService（取 latest_frame）
         sink     : sink(payload: dict, ts: str)，由调用方决定怎么落库。
                    主程序传的是 writer.submit 包一层——所有写库都走单线程队列，
                    否则眼动线程和摄像头写索引线程会抢同一个 SQLite（实测报
                    "database is locked"）。
+        pipe     : 复用上一轮的 EyePipeline（调用方保留实例）。给了就只 reset
+                   状态、不再重建模型：onnxruntime + CUDA 每重建一次，
+                   进程线程 +16、内存 +17 MB，而 gc 回收不掉，反复启停会一直涨。
         """
         super().__init__(name='eye-worker', daemon=True)
         self.camera = camera
@@ -91,6 +95,7 @@ class EyeWorker(threading.Thread):
         self.table = table
         self.interval = max(0.02, float(interval))
         self.provider = provider
+        self._shared_pipe = pipe
 
         self._lock = threading.Lock()
         # 注意不能叫 _stop：threading.Thread 内部有同名方法，覆盖后 join() 会报
@@ -123,7 +128,15 @@ class EyeWorker(threading.Thread):
     def run(self) -> None:
         started = time.perf_counter()
         try:
-            self._build_pipeline()
+            if self._shared_pipe is not None:
+                # 复用上一场的管线：只清状态，不重新加载模型（见 __init__ 注释）
+                self._shared_pipe.reset()
+                self.pipe = self._shared_pipe
+                self._update(provider=str(getattr(self.pipe.detector,
+                                                  'active_provider', '')))
+                print('[眼动] 复用已加载的模型（省掉一次重建）', flush=True)
+            else:
+                self._build_pipeline()
         except Exception as exc:                          # noqa: BLE001
             msg = self._explain(exc)
             self._update(loading=False, running=False, error=msg)
