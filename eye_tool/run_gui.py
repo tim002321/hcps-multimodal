@@ -122,7 +122,9 @@ class SizeProbe(QtCore.QThread):
         modes = []
         try:
             from eyetool.params import probe_resolutions
-            modes = probe_resolutions(self.ffmpeg, self.device)
+            # 6 秒足够正常的 -list_options（实测 0.3~1 秒）；设备被别的程序
+            # 占着时 ffmpeg 会一直等，缩短超时免得界面长时间停在"探测中"
+            modes = probe_resolutions(self.ffmpeg, self.device, timeout=6.0)
         except Exception:                                  # noqa: BLE001
             modes = []
         self.done.emit(self.device, modes)
@@ -424,6 +426,7 @@ class Window(QtWidgets.QMainWindow):
         self._size_modes = []            # 当前设备探测到的模式（已精简）
         self._all_modes = []             # 探测到的全部模式（tooltip 用）
         self._modes_cache = {}           # 设备名 → 模式列表，避免反复探测
+        self._pending_size_device = ''   # 探测进行中又换了设备，结束后补探
         self._sizes_ready = False
         # 这台设备的分辨率是否可用（探测成功才允许选）。采集进行中再叠加"锁定"。
         self._size_available = False
@@ -459,7 +462,12 @@ class Window(QtWidgets.QMainWindow):
         current = self.params.capture.device
         self._devices = list(names or [])
         if not self._devices:
+            # 关键：这里不能只写状态栏就 return —— 分辨率下拉还停在"探测中…"，
+            # 看起来像一直卡住。扫不到设备就等于问不出它支持什么，直接给结论。
             self.status.setText('没扫到摄像头：检查 USB / 是否被别的程序独占 / 点「刷新」重试')
+            self._build_size_combo([], '没扫到摄像头，无法确定它支持哪些分辨率。\n'
+                                       '检查 USB、是否被别的程序独占（相机 App、另一个眼动工具实例），'
+                                       '然后点「刷新」。')
             return
 
         online = bool(current) and current in self._devices
@@ -506,16 +514,26 @@ class Window(QtWidgets.QMainWindow):
     def _refresh_sizes(self, device):
         """问 ffmpeg 这台设备支持哪些分辨率（后台线程，结果缓存）。"""
         if not device:
+            self._build_size_combo([], '还没有可用设备，无法探测分辨率。')
             return
         cached = self._modes_cache.get(device)
         if cached:
             self._build_size_combo(cached)
             return
+        # 采集中不去探测：ffmpeg 已经把设备独占了，再起一个会一直等到超时，
+        # 界面就会长时间停在"探测中…"。下拉此时本来就是锁的，不刷新也没损失。
+        if self.worker is not None:
+            self.status.setText('采集中不重新探测分辨率（停止后点「刷新」）')
+            return
         if self._size_thread is not None and self._size_thread.isRunning():
+            # 上一次还在跑（设备忙时会拖到超时）：记下这次要探的设备，
+            # 等它结束后补一次。直接 return 会让界面一直停在"探测中…"。
+            self._pending_size_device = device
             return
         self.combo_size.setEnabled(False)
         self.combo_size.clear()
         self.combo_size.addItem('探测中…', None)
+        self.combo_size.setToolTip('正在问这台摄像头支持哪些分辨率…（最多 6 秒）')
         self._size_thread = SizeProbe(self.params.capture.ffmpeg, device, self)
         self._size_thread.done.connect(self._on_sizes)
         self._size_thread.start()
@@ -528,8 +546,13 @@ class Window(QtWidgets.QMainWindow):
         self._build_size_combo(modes)
         if not modes:
             self.status.setText('「%s」读不到支持的分辨率，先锁定当前设置' % device)
+        # 探测期间用户又换了设备：补探最新的那台，否则它永远停在"探测中…"
+        pending = getattr(self, '_pending_size_device', '')
+        self._pending_size_device = ''
+        if pending and pending != device:
+            self._refresh_sizes(pending)
 
-    def _build_size_combo(self, modes):
+    def _build_size_combo(self, modes, reason=''):
         """用探测结果重填下拉：只列常用档，自动选中这台能跑的最高一档。
 
         原则：**没验证过能用的一档都不放进来**。
@@ -552,9 +575,10 @@ class Window(QtWidgets.QMainWindow):
             combo.setCurrentIndex(0)
             combo.setEnabled(False)
             combo.blockSignals(False)
-            combo.setToolTip('没能从这台设备读到支持的分辨率（ffmpeg 不在、设备被占用、\n'
-                             '或驱动不报告能力），所以只保留当前设置，不给选。\n'
-                             '确认 ffmpeg 可用后点「刷新」重试。')
+            combo.setToolTip(reason or (
+                '没能从这台设备读到支持的分辨率（ffmpeg 不在、设备被占用、\n'
+                '或驱动不报告能力），所以只保留当前设置，不给选。\n'
+                '确认 ffmpeg 可用后点「刷新」重试。'))
             self._size_modes = []
             self._all_modes = []
             return
