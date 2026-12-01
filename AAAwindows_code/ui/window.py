@@ -1312,6 +1312,29 @@ class _CameraScanThread(QThread):
         self.found.emit(items)
 
 
+class _SizeProbeThread(QThread):
+    """后台探测某台摄像头支持的分辨率（ffmpeg -list_options，约 0.5~1 秒）。
+
+    写死三档的问题是：设备不支持的那档选了一点反应都没有，ffmpeg 只报
+    "Could not set video options"。按设备真实能力列就不会选错。
+    """
+
+    done = pyqtSignal(list)
+
+    def __init__(self, device: str, parent=None):
+        super().__init__(parent)
+        self.device = device
+
+    def run(self) -> None:                            # noqa: D401 - Qt 线程入口
+        modes = []
+        try:
+            from devices.camera_devices import probe_resolutions
+            modes = probe_resolutions(self.device)
+        except Exception:                             # noqa: BLE001
+            modes = []
+        self.done.emit(modes)
+
+
 class CameraPage(BasePage):
     """USB 摄像头：实时预览 + 按配置帧率（默认 15fps）截帧入库。"""
 
@@ -1393,13 +1416,16 @@ class CameraPage(BasePage):
 
         row2 = field_row('分辨率')
         self.size_combo = QComboBox()
-        sizes = (('640×480', (640, 480)), ('1280×720', (1280, 720)),
-                 ('1920×1080', (1920, 1080)))
-        for text, (w, h) in sizes:
-            self.size_combo.addItem(text, (w, h))
+        self.size_combo.setToolTip('这台摄像头实际支持的分辨率（自动探测）')
+        self._size_thread: Optional[_SizeProbeThread] = None
+        self._size_modes: List[Dict[str, Any]] = []
+        # 先用常用档位占位，设备扫描完再按它的真实能力重填
+        _fallback = ((640, 480), (1280, 720), (1920, 1080))
+        for w, h in _fallback:
+            self.size_combo.addItem('{}×{}'.format(w, h), (w, h))
         want = (int(getattr(cam_cfg, 'camera_width', 640) or 640),
                 int(getattr(cam_cfg, 'camera_height', 480) or 480))
-        index = next((i for i, (_t, size) in enumerate(sizes) if size == want), 0)
+        index = next((i for i, size in enumerate(_fallback) if size == want), 0)
         self.size_combo.setCurrentIndex(index)
         self.size_combo.currentIndexChanged.connect(lambda _i: self._schedule_restart())
         row2.addWidget(self.size_combo, 1)
@@ -1516,6 +1542,46 @@ class CameraPage(BasePage):
         self.device_hint.setText(hint)
         # 让「设备准备页 / 重启采集」也用这一台（quiet：别把上面这条提示冲掉）
         self._on_device_changed(row, quiet=True)
+        self._probe_sizes()
+
+    # ------------------------------------------------------------- 分辨率探测
+    def _probe_sizes(self) -> None:
+        """问所选这台摄像头支持哪些分辨率（后台线程，失败就保留固定档位）。"""
+        index = self._selected_index()
+        name = ''
+        for item in self._camera_items:
+            if int(item['index']) == index:
+                name = str(item.get('name') or '')
+                break
+        if not name:
+            return                       # 只探到序号、拿不到名字，无从探测
+        if self._size_thread is not None and self._size_thread.isRunning():
+            return
+        self._size_thread = _SizeProbeThread(name, self)
+        self._size_thread.done.connect(self._on_sizes)
+        self._size_thread.start()
+
+    def _on_sizes(self, modes: List[Dict[str, Any]]) -> None:
+        if not modes:
+            return                       # 探测失败保持原样，不打扰用户
+        self._size_modes = list(modes)
+        want = self.size_combo.currentData() or (640, 480)
+        self.size_combo.blockSignals(True)
+        self.size_combo.clear()
+        for mode in self._size_modes:
+            w, h = int(mode['width']), int(mode['height'])
+            fps = float(mode.get('fps') or 0)
+            self.size_combo.addItem('{}×{}'.format(w, h) + (' @{:.0f}'.format(fps) if fps else ''),
+                                    (w, h))
+        index = self.size_combo.findData(tuple(want))
+        if index < 0:
+            # 原来那档不被支持，选面积最接近的，而不是默默跳到最高或最低
+            target = int(want[0]) * int(want[1])
+            index = min(range(len(self._size_modes)),
+                        key=lambda i: abs(int(self._size_modes[i]['width'])
+                                          * int(self._size_modes[i]['height']) - target))
+        self.size_combo.setCurrentIndex(index)
+        self.size_combo.blockSignals(False)
 
     def _on_device_changed(self, row: int, quiet: bool = False) -> None:
         index = self._selected_index()
@@ -1534,6 +1600,7 @@ class CameraPage(BasePage):
         if hint is not None and not quiet and name:
             hint.setText('当前：{}（index {}）'.format(name, index))
         if not quiet:
+            self._probe_sizes()           # 换了设备：分辨率候选跟着换
             self._schedule_restart()      # 正在采集就自动用新设备重开
 
     def _selected_index(self) -> int:

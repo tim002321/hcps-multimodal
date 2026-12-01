@@ -77,6 +77,25 @@ class ScanThread(QtCore.QThread):
         self.done.emit(names)
 
 
+class SizeProbe(QtCore.QThread):
+    """后台探测某台摄像头支持的分辨率（ffmpeg -list_options，约 0.5~1 秒）。"""
+
+    done = QtCore.pyqtSignal(str, list)
+
+    def __init__(self, ffmpeg, device, parent=None):
+        super().__init__(parent)
+        self.ffmpeg = ffmpeg
+        self.device = device
+
+    def run(self):
+        modes = []
+        try:
+            from eyetool.params import probe_resolutions
+            modes = probe_resolutions(self.ffmpeg, self.device)
+        except Exception:                                  # noqa: BLE001
+            modes = []
+        self.done.emit(self.device, modes)
+
 
 class Worker(QtCore.QThread):
     updated = QtCore.pyqtSignal(dict)
@@ -293,20 +312,23 @@ class Window(QtWidgets.QMainWindow):
 
         cam.addWidget(QtWidgets.QLabel('  分辨率'))
         self.combo_size = QtWidgets.QComboBox()
-        self.combo_size.setMinimumWidth(130)
-        for w, h in SIZES:
-            self.combo_size.addItem('%d×%d' % (w, h), (w, h))
+        self.combo_size.setMinimumWidth(150)
+        self.combo_size.setToolTip('这台摄像头实际支持的分辨率（自动探测）')
         self.combo_size.currentIndexChanged.connect(self.on_size_changed)
         cam.addWidget(self.combo_size)
         root.addLayout(cam)
 
         self._devices = []
         self._scan_thread = None
-        # 先按当前参数占位，扫描结果回来再对齐
+        self._size_thread = None
+        self._size_modes = []            # 当前设备探测到的模式
+        self._modes_cache = {}           # 设备名 → 模式列表，避免反复探测
+        self._sizes_ready = False
+        # 先按当前参数占位，扫描结果回来再按设备实际能力重填
         self.combo_device.blockSignals(True)
         self.combo_device.addItem(self.params.capture.device, self.params.capture.device)
         self.combo_device.blockSignals(False)
-        self._sync_size_combo()
+        self._build_size_combo([{'width': w, 'height': h, 'fps': 0} for w, h in SIZES])
         QtCore.QTimer.singleShot(150, self.scan_devices)
 
         self.btn_start.clicked.connect(self.toggle)
@@ -347,25 +369,24 @@ class Window(QtWidgets.QMainWindow):
 
         if online:
             self.status.setText('摄像头 %d 台' % len(self._devices))
-            return
-        # 配置那台不在线：自动切到第一台可用的，并说清楚发生了什么
-        self.params.capture.device = self._devices[0]
-        save_prefs(self._devices[0], self.params.capture.width, self.params.capture.height)
-        self.status.setText('「%s」不在线，已切到 %s（直接点「开始」即可）'
-                            % (current or '上次的设备', self._devices[0]))
+        else:
+            # 配置那台不在线：自动切到第一台可用的，并说清楚发生了什么
+            self.params.capture.device = self._devices[0]
+            save_prefs(self._devices[0], self.params.capture.width,
+                       self.params.capture.height)
+            self.status.setText('「%s」不在线，已切到 %s（直接点「开始」即可）'
+                                % (current or '上次的设备', self._devices[0]))
+        # 换过设备就得重新问一遍它支持哪些分辨率
+        self._refresh_sizes(self.params.capture.device)
 
     def on_device_changed(self, _row):
         name = self.combo_device.currentData() or ''
         if not name:
             return
         self.params.capture.device = str(name)
-        # 4K 相机之外多半只支持到 1080p；当前若还挂在 4K 上直接改成 1080p，
-        # 否则 ffmpeg 起流会失败（报 Could not set video options）。
-        if (self.params.capture.width >= 3000
-                and not any(k in str(name) for k in ('4K', '4k', '8K'))):
-            self._set_size(1920, 1080)
-            if self.status.text().startswith('摄像头'):
-                self.status.setText('%s 已切到 1080p（4K 多半不支持）' % name)
+        # 分辨率候选跟着设备走：换了设备就重新问这台支持哪些模式，
+        # 不再用写死的 4 档（内置摄像头根本没有 4K，列出来只会误导）
+        self._refresh_sizes(str(name))
         save_prefs(name, self.params.capture.width, self.params.capture.height)
         self._schedule_restart()
 
@@ -377,20 +398,71 @@ class Window(QtWidgets.QMainWindow):
         save_prefs(self.params.capture.device, *data)
         self._schedule_restart()
 
-    def _sync_size_combo(self):
-        """把下拉框对齐到当前参数（含不在候选表里的自定义分辨率）。"""
+    # ---------------------------------------------------------- 分辨率探测
+    def _refresh_sizes(self, device):
+        """问 ffmpeg 这台设备支持哪些分辨率（后台线程，结果缓存）。"""
+        if not device:
+            return
+        cached = self._modes_cache.get(device)
+        if cached:
+            self._build_size_combo(cached)
+            return
+        if self._size_thread is not None and self._size_thread.isRunning():
+            return
+        self.combo_size.setEnabled(False)
+        self.combo_size.clear()
+        self.combo_size.addItem('探测中…', None)
+        self._size_thread = SizeProbe(self.params.capture.ffmpeg, device, self)
+        self._size_thread.done.connect(self._on_sizes)
+        self._size_thread.start()
+
+    def _on_sizes(self, device, modes):
+        self.combo_size.setEnabled(True)
+        if modes:
+            self._modes_cache[device] = modes
+        self._build_size_combo(modes or [{'width': w, 'height': h, 'fps': 0}
+                                         for w, h in SIZES])
+        if not modes:
+            self.status.setText('「%s」的分辨率探测失败，先列出常用档位' % device)
+
+    def _build_size_combo(self, modes):
+        """用探测结果重填下拉，并尽量保住当前分辨率。
+
+        当前值不在列表里时选**面积最接近**的那档，而不是默默跳到 4K 或 480p。
+        """
+        self._size_modes = list(modes or [])
         want = (int(self.params.capture.width), int(self.params.capture.height))
         combo = self.combo_size
         combo.blockSignals(True)
-        if combo.findData(want) < 0:
-            combo.insertItem(0, '%d×%d' % want, want)
-        combo.setCurrentIndex(combo.findData(want))
+        combo.clear()
+        for mode in self._size_modes:
+            w, h = int(mode['width']), int(mode['height'])
+            fps = float(mode.get('fps') or 0)
+            text = '%d×%d' % (w, h) + (' @%.0f' % fps if fps else '')
+            combo.addItem(text, (w, h))
+        index = combo.findData(want)
+        if index < 0 and self._size_modes:
+            target = want[0] * want[1]
+            index = min(range(len(self._size_modes)),
+                        key=lambda i: abs(int(self._size_modes[i]['width'])
+                                          * int(self._size_modes[i]['height']) - target))
+            pick = (int(self._size_modes[index]['width']),
+                    int(self._size_modes[index]['height']))
+            self.params.capture.width, self.params.capture.height = pick
+            self.status.setText('当前分辨率 %d×%d 不被支持，已改为 %d×%d'
+                                % (want[0], want[1], pick[0], pick[1]))
+        combo.setCurrentIndex(index if index >= 0 else 0)
         combo.blockSignals(False)
+
+    def _sync_size_combo(self):
+        """把下拉对齐到当前参数（候选来自最近一次探测结果）。"""
+        modes = self._size_modes or [{'width': w, 'height': h, 'fps': 0} for w, h in SIZES]
+        self._build_size_combo(modes)
 
     def _set_size(self, width, height):
         self.params.capture.width = int(width)
         self.params.capture.height = int(height)
-        self._sync_size_combo()
+        self._build_size_combo(self._size_modes)
 
     def _set_camera_controls(self, enabled):
         """扫描按钮状态。设备/分辨率下拉**不禁用**：采集时换一台也能用，

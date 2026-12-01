@@ -170,6 +170,47 @@ def display_name(item: Dict[str, object]) -> str:
     return '{} · {}'.format(index, name)
 
 
+def probe_resolutions(device: str, timeout: float = 12.0) -> List[Dict[str, object]]:
+    """问这台摄像头**实际支持**哪些分辨率与帧率。
+
+    界面原来写死 640×480 / 1280×720 / 1920×1080 三档，选了设备不支持的那档
+    ffmpeg 只会报 "Could not set video options"。这里按设备真实能力列，
+    列表里出现的就是能用的。
+
+    返回（按像素数降序）：[{'width': 1280, 'height': 720, 'fps': 30.0, 'pix_fmt': 'yuyv422'}]
+    找不到 ffmpeg / 设备被占用时返回空列表，调用方退回固定表。
+    """
+    import re
+
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or not device:
+        return []
+    try:
+        out = subprocess.run([ffmpeg, '-hide_banner', '-list_options', 'true',
+                              '-f', 'dshow', '-i', 'video={}'.format(device)],
+                             capture_output=True, text=True, timeout=timeout,
+                             encoding='utf-8', errors='replace').stderr or ''
+    except Exception:                                     # noqa: BLE001
+        return []
+
+    pattern = re.compile(
+        r'pixel_format=(\w+)\s+min s=(\d+)x(\d+) fps=([\d.]+)\s+'
+        r'max s=(\d+)x(\d+) fps=([\d.]+)')
+    modes: Dict[tuple, tuple] = {}
+    for match in pattern.finditer(out):
+        pix, w1, h1, f1, w2, h2, f2 = match.groups()
+        for w, h, fps in ((w1, h1, f1), (w2, h2, f2)):
+            key = (int(w), int(h))
+            value = (float(fps), pix)
+            if key not in modes or value[0] > modes[key][0]:
+                modes[key] = value
+
+    items = [{'width': w, 'height': h, 'fps': v[0], 'pix_fmt': v[1]}
+             for (w, h), v in modes.items()]
+    items.sort(key=lambda item: int(item['width']) * int(item['height']), reverse=True)
+    return items
+
+
 def backend_of(items: List[Dict[str, object]], index: int, default: str = 'dshow') -> str:
     """这台设备是用哪个后端探到的：dshow / msmf。
 

@@ -76,6 +76,50 @@ def probe_pixel_formats(ffmpeg: str, device: str, timeout: float = 12.0) -> list
     return order
 
 
+def probe_resolutions(ffmpeg: str, device: str, timeout: float = 12.0) -> list:
+    """列出这台摄像头**实际支持**的分辨率与帧率。
+
+    为什么不再写死一张表：不同摄像头差别很大。笔记本内置摄像头只有
+    1280×720 / 960×540 / 848×480 / 640×480 这几档，而 4K 那台是
+    3840×2160 / 2688×1512 / 2560×1440 / 2304×1296 / 1920×1080。
+    列一堆设备根本不支持的分辨率，用户选了什么也不会发生（ffmpeg 直接报
+    "Could not set video options"）。
+
+    返回（按像素数降序）：
+        [{'width': 1280, 'height': 720, 'fps': 30.0, 'pix_fmt': 'mjpeg'}, ...]
+
+    设备拿不到（被占用 / 名字不对）时返回空列表，调用方退回固定表。
+    """
+    import re
+    import subprocess
+    try:
+        out = subprocess.run([ffmpeg, '-hide_banner', '-list_options', 'true',
+                              '-f', 'dshow', '-i', 'video={}'.format(device)],
+                             capture_output=True, text=True, timeout=timeout,
+                             encoding='utf-8', errors='replace').stderr or ''
+    except Exception:                                      # noqa: BLE001
+        return []
+
+    # 每行长这样：
+    #   pixel_format=yuyv422  min s=1280x720 fps=10 max s=1280x720 fps=30
+    pattern = re.compile(
+        r'pixel_format=(\w+)\s+min s=(\d+)x(\d+) fps=([\d.]+)\s+'
+        r'max s=(\d+)x(\d+) fps=([\d.]+)')
+    modes = {}
+    for match in pattern.finditer(out):
+        pix, w1, h1, f1, w2, h2, f2 = match.groups()
+        for w, h, fps in ((w1, h1, f1), (w2, h2, f2)):
+            key = (int(w), int(h))
+            value = (float(fps), pix)
+            if key not in modes or value[0] > modes[key][0]:
+                modes[key] = value
+
+    items = [{'width': w, 'height': h, 'fps': v[0], 'pix_fmt': v[1]}
+             for (w, h), v in modes.items()]
+    items.sort(key=lambda item: item['width'] * item['height'], reverse=True)
+    return items
+
+
 @dataclass
 class CaptureParams:
     # 这台 4K 自动对焦相机的实测能力（ffmpeg -list_options）：
