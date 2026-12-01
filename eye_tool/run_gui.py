@@ -313,24 +313,27 @@ class Window(QtWidgets.QMainWindow):
         current = self.params.capture.device
         self._devices = list(names or [])
         if not self._devices:
-            self.status.setText('没扫到摄像头：检查 USB / 是否被别的程序独占')
+            self.status.setText('没扫到摄像头：检查 USB / 是否被别的程序独占 / 点「刷新」重试')
             return
 
+        online = bool(current) and current in self._devices
         self.combo_device.blockSignals(True)
         self.combo_device.clear()
+        # 只列**真正在线**的设备。原来会把配置里那台（可能早拔了）插到首位并选中，
+        # 结果下拉里只有一条"xxx（未检测到）"，看着就像"搜不到摄像头"。
         for name in self._devices:
             self.combo_device.addItem(name, name)
-        if current and current not in self._devices:
-            # 参数里配的那台不在了：仍留在列表首位并标注，方便看出"为什么画面不对"
-            self.combo_device.insertItem(0, '%s（未检测到）' % current, current)
-        pick = self.combo_device.findData(current)
-        self.combo_device.setCurrentIndex(pick if pick >= 0 else 0)
+        self.combo_device.setCurrentIndex(self._devices.index(current) if online else 0)
         self.combo_device.blockSignals(False)
-        if pick < 0:
-            self.status.setText('配置的「%s」不在线，已选 %s'
-                                % (current, self._devices[0]))
-        else:
+
+        if online:
             self.status.setText('摄像头 %d 台' % len(self._devices))
+            return
+        # 配置那台不在线：自动切到第一台可用的，并说清楚发生了什么
+        self.params.capture.device = self._devices[0]
+        save_prefs(self._devices[0], self.params.capture.width, self.params.capture.height)
+        self.status.setText('「%s」不在线，已切到 %s（直接点「开始」即可）'
+                            % (current or '上次的设备', self._devices[0]))
 
     def on_device_changed(self, _row):
         name = self.combo_device.currentData() or ''

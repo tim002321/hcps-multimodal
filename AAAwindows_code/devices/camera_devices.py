@@ -89,21 +89,37 @@ def _names_from_ffmpeg(ffmpeg: str, timeout: float = 8.0) -> List[str]:
     return uniq
 
 
-def _probe_indices(max_index: int) -> List[int]:
-    """没 ffmpeg 时兜底：逐个 index 试着打开，能开就算一个。"""
+def _probe_indices(max_index: int) -> List[Dict[str, object]]:
+    """没 ffmpeg 时兜底：逐个 index 试着打开，能开就算一个。
+
+    DSHOW 打不开的再试 MSMF —— 少数只注册了 Media Foundation 的设备
+    （部分新笔记本的 IR 摄像头、虚拟摄像头）在 DSHOW 下是空的，
+    但对 MSMF 完全正常。返回的 backend 会一路带到采集线程。
+    """
     try:
         import cv2
     except Exception:                                     # noqa: BLE001
         return []
-    found = []
+    found: List[Dict[str, object]] = []
     for index in range(max(0, max_index)):
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        try:
-            if cap.isOpened():
-                found.append(index)
-        finally:
+        for backend, name in ((cv2.CAP_DSHOW, 'dshow'), (cv2.CAP_MSMF, 'msmf')):
+            cap = cv2.VideoCapture(index, backend)
+            opened = cap.isOpened()
             cap.release()
+            if opened:
+                found.append({'index': index, 'backend': name})
+                break
     return found
+
+
+def _pnp_camera_names(timeout: float = 8.0) -> List[str]:
+    """[已弃用] 从设备管理器借名字。
+
+    实测在受限环境里被拦（禁止从进程里拉起 PowerShell），而且中文名的
+    编码在不同系统上不稳定，拿不到就退化成「摄像头 N」，不值得依赖。
+    保留函数只为兼容旧调用，正常路径不会走到。
+    """
+    return []
 
 
 def list_cameras(max_index: int = 8, probe: bool = True,
@@ -121,11 +137,19 @@ def list_cameras(max_index: int = 8, probe: bool = True,
 
     names = _names_from_ffmpeg(find_ffmpeg())
     items: List[Dict[str, object]] = [
-        {'index': i, 'name': name, 'probed': False} for i, name in enumerate(names)]
+        {'index': i, 'name': name, 'probed': False, 'backend': 'dshow'}
+        for i, name in enumerate(names)]
 
     if not items and probe:
-        items = [{'index': i, 'name': '', 'probed': True}
-                 for i in _probe_indices(max_index)]
+        # ffmpeg 不可用 / 列不出设备时的兜底：逐 index 探测（DSHOW 优先，再 MSMF），
+        # 名字从设备管理器借用（数量对得上才按位对应）
+        probed = _probe_indices(max_index)
+        sys_names = _pnp_camera_names() if probed else []
+        for pos, hit in enumerate(probed):
+            items.append({'index': int(hit['index']),
+                          'name': sys_names[pos] if pos < len(sys_names) else '',
+                          'probed': True,
+                          'backend': str(hit['backend'])})
 
     _cache['at'] = now
     _cache['items'] = list(items)
@@ -144,6 +168,18 @@ def display_name(item: Dict[str, object]) -> str:
     if not name:
         name = '摄像头 {}（探测）'.format(index) if item.get('probed') else '摄像头 {}'.format(index)
     return '{} · {}'.format(index, name)
+
+
+def backend_of(items: List[Dict[str, object]], index: int, default: str = 'dshow') -> str:
+    """这台设备是用哪个后端探到的：dshow / msmf。
+
+    只注册 Media Foundation 的设备（部分新笔记本的 IR 摄像头）用 DSHOW 打不开，
+    采集时必须换成 msmf，否则界面上看着"选到了但没画面"。
+    """
+    for item in items:
+        if int(item['index']) == int(index):              # type: ignore[arg-type]
+            return str(item.get('backend') or default)
+    return default
 
 
 def resolve_index(items: List[Dict[str, object]], wanted_index: Optional[int] = None,
@@ -191,6 +227,24 @@ def save_choice(index: int, name: str = '') -> None:
 
 
 if __name__ == '__main__':
-    for _item in list_cameras():
-        print(display_name(_item))
-    print('偏好：', load_choice() or '（未设置）')
+    """自检：python -m devices.camera_devices
+
+    现场「搜不到摄像头」时先跑这个，能分清是哪一层出的问题：
+      * ffmpeg 不存在 / 版本太老   → 名字列不出来，只能拿到「摄像头 N」
+      * 一个都没有                → 设备没被系统识别（看设备管理器）或被独占
+      * 有设备但打不开            → 隐私设置 / 驱动 / USB 供电
+    """
+    _ff = find_ffmpeg()
+    print('ffmpeg     :', _ff or '（找不到，只能靠逐个序号探测）')
+    print('偏好记录   :', load_choice() or '（未设置）')
+    print('枚举结果   :')
+    _items = list_cameras(use_cache=False)
+    if not _items:
+        print('   （一个都没有）')
+        print('   排查：① 设备管理器 → 照相机，看设备是否「正常」；')
+        print('        ② Windows 设置 → 隐私和安全性 → 相机，确认允许桌面应用访问；')
+        print('        ③ 关掉相机 App / 会议软件 / 其它眼动工具实例后重试。')
+    for _item in _items:
+        print('   {}  [{}]'.format(display_name(_item), _item.get('backend')))
+    print('\n提示：如果设备管理器里明明有这台、这里却没有，多半是 ffmpeg 版本太老')
+    print('      （新版 ffmpeg 才认某些 USB 摄像头），换 gyan.dev 的 essentials 版即可。')

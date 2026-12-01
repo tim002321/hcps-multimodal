@@ -1563,13 +1563,20 @@ class CameraPage(BasePage):
         """按界面上的参数启动采集（首帧没到之前显示「正在打开」）。"""
         window = self.window_ref
         width, height = self.size_combo.currentData()
+        index = self._selected_index()
+        # 后端跟着枚举结果走：只注册了 Media Foundation 的设备用 DSHOW 会打不开
+        try:
+            from devices.camera_devices import backend_of
+            backend = backend_of(self._camera_items, index)
+        except Exception:                             # noqa: BLE001
+            backend = 'dshow'
         config = {
-            'index': self._selected_index(),
+            'index': index,
             'width': width,
             'height': height,
             'fps': float(self.fps_spin.value()),
             'quality': int(self.quality_spin.value()),
-            'backend': 'dshow',
+            'backend': backend,
         }
         # 4K 那台首帧要 6 秒左右（实测），期间 latest_frame 一直是 None。
         # 先给一个"正在打开"，等第一帧到了再换「采集中」，否则用户以为没反应。
