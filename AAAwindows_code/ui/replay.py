@@ -354,6 +354,22 @@ def _pupil_of(values: List[Any]) -> Optional[float]:
     return None
 
 
+def _floats(values) -> List[float]:
+    """尽量转 float，坏值跳过。
+
+    现场出现过 value 列里混进半截 JSON（断电/写一半），原来一句
+    `[float(v) for v in samples]` 会让整段回放直接抛 ValueError，
+    一条坏数据废掉整场会话 —— 这里改成跳过，坏了几点不影响其余。
+    """
+    result: List[float] = []
+    for value in values:
+        try:
+            result.append(float(value))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
 def load_db_packets(db_path: str, limit_seconds: Optional[float] = None,
                     include: Optional[Any] = None,
                     time_range: Optional[Tuple[float, float]] = None
@@ -398,14 +414,21 @@ def load_db_packets(db_path: str, limit_seconds: Optional[float] = None,
 
     packets: List[Tuple[float, str, Dict[str, Any]]] = []
     for index, (ts, samples) in enumerate(sorted(ecg_groups.items())):
+        ecg_values = _floats(samples)
+        if not ecg_values:
+            continue
         decoded: Dict[str, Any] = {
-            'ECG': {'ECG': [float(v) for v in samples]},
+            'ECG': {'ECG': ecg_values},
             '_包号': index,
         }
         if temp_groups.get(ts):
-            decoded['ECG']['体温'] = float(temp_groups[ts][0])
+            parsed = _floats(temp_groups[ts])
+            if parsed:
+                decoded['ECG']['体温'] = parsed[0]
         if resp_groups.get(ts):
-            decoded['呼吸'] = [float(v) for v in resp_groups[ts]]
+            parsed = _floats(resp_groups[ts])
+            if parsed:
+                decoded['呼吸'] = parsed
         if accel_groups.get(ts):
             decoded['三轴'] = accel_groups[ts]
         packets.append((_to_epoch(ts), 'ecg', decoded))

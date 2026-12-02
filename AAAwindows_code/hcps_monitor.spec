@@ -37,7 +37,8 @@ datas = [
     (os.path.join(HERE, 'ui', 'assets'), os.path.join('ui', 'assets')),
 ] + winrt_datas
 
-hiddenimports = winrt_hidden + ultralytics_hidden
+# openpyxl 只有会话导出时会 import（函数内导入），显式收进来免得打包漏掉
+hiddenimports = winrt_hidden + ultralytics_hidden + ['openpyxl', 'et_xmlfile']
 
 # 只排除确定用不到的东西。scipy / matplotlib / pandas 不动 —— ultralytics 会间接用到。
 #
@@ -52,7 +53,8 @@ hiddenimports = winrt_hidden + ultralytics_hidden
 # 我们只做推理不做导出。不排的话它们会被拖进来，白多约 1GB。
 excludes = [
     'pylsl',            # 肌电，主程序从不 import
-    'serial',           # 旧版串口手环，主程序从不 import
+    # serial（pyserial）不能排除：422 转发 devices/serial_forward.py 要用它。
+    # 之前这里排掉了，打包版一开转发就报「未安装 pyserial」。
     'tkinter',          # 界面是 PyQt5
     'IPython',
     'jupyter',

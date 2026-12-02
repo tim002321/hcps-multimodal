@@ -134,6 +134,18 @@ def _write_csv(path: str, columns: List[str], rows: List[List[Any]]) -> None:
         writer.writerows(rows)
 
 
+def _xlsx_cell(value: Any) -> Any:
+    """Excel 单元格口径：去掉控制字符（openpyxl 会抛 IllegalCharacter）、超长截断。
+
+    现场 AOI 名称、备注里出现过 \x00/\x01（设备固件写坏），一条脏字符串
+    会让整份 xlsx 导出失败；Excel 单元格上限 32767 字符，超了也会打不开。
+    """
+    if isinstance(value, str):
+        from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+        return ILLEGAL_CHARACTERS_RE.sub('', value)[:32767]
+    return value
+
+
 def _write_xlsx(path: str, tables: Dict[str, Tuple[List[str], List[List[Any]]]]) -> List[str]:
     """每表一个 sheet；超行数的按 XLSX_MAX_ROWS 截断，返回被截断的表名。"""
     from openpyxl import Workbook
@@ -148,11 +160,11 @@ def _write_xlsx(path: str, tables: Dict[str, Tuple[List[str], List[List[Any]]]])
         sheet = book.create_sheet(title=name[:31])
         header = []
         for text in columns:
-            cell = WriteOnlyCell(sheet, value=text)
+            cell = WriteOnlyCell(sheet, value=_xlsx_cell(text))
             header.append(cell)
         sheet.append(header)
         for row in rows:
-            sheet.append([_cell(value) for value in row])
+            sheet.append([_xlsx_cell(_cell(value)) for value in row])
     book.save(path)
     return truncated
 

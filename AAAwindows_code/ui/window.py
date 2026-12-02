@@ -1772,6 +1772,7 @@ class MonitorWindow(QMainWindow):
         self.clock_info = clock_info
         # 422 串口转发线程（devices.serial_forward.SerialForwarder），没启用时为 None
         self.forwarder = forwarder
+        self._clock_logged = False
         # 打哈欠检测：配置 + 后台线程 + 状态快照（线程写、界面读）
         self.cfg = config
         self.yawn_state: Optional[YawnState] = None
@@ -1996,6 +1997,22 @@ class MonitorWindow(QMainWindow):
         text = '  |  '.join(p for p in parts if p)
         self.status_right.setText(text)
         self.status_right.setToolTip(text)
+
+    def _log_clock_once(self) -> None:
+        """把启动时查到的那条时钟状态写进当前会话库（每个会话只写一次）。
+
+        为什么不在启动时写：那会让「打开程序但没采数据」也生成一个库文件，
+        会话列表里全是只有 time_sync 的幽灵会话（is_empty_db 按尺寸判，写了表就不算空）。
+        """
+        if self._clock_logged:
+            return
+        storage = self._storage()
+        if storage is None:
+            return
+        from core import clock_sync
+
+        clock_sync.record(storage, getattr(self, 'clock_info', None))
+        self._clock_logged = True
 
     def apply_network(self, values: Dict[str, Any]) -> List[str]:
         """保存眼动仪与服务器地址：写回 config.ini → 刷状态栏 → 眼动仪重连。
@@ -2320,6 +2337,7 @@ class MonitorWindow(QMainWindow):
     def connect_devices(self) -> None:
         """一键连接：启动 BLE 扫描/连接 + 打开摄像头。"""
         self.begin_acquisition()
+        self._log_clock_once()
         self.status.set('camera', 'connecting', '', '正在打开摄像头…')
         if self.ble_start is not None:
             self.status.set('ecg', 'scanning', '', '正在扫描蓝牙…')
@@ -2425,6 +2443,8 @@ class MonitorWindow(QMainWindow):
         # 新会话：曲线清空、采集基线重记，避免「这次采到没有」用上一场的存量
         self.buffers.reset()
         self.begin_acquisition()
+        self._clock_logged = False        # 新会话要重新记一条时钟状态
+        self._log_clock_once()
         self._refresh_session_info()
         print('[会话] 已切换：{} / {}'.format(profile.name, profile.task), flush=True)
         print('[存储] ' + new_storage.db_path, flush=True)

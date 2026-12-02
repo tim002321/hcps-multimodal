@@ -231,8 +231,10 @@ class EyePage(BasePage):
         """每秒刷新：瞳孔直径一个数，外加上面那行状态与来源。"""
         service = getattr(self.window_ref, 'eye_service', None)
         if service is None:
-            self.pupil_tile.set_unit('')
-            self.pupil_tile.set_value('--', note='接收线程没有起来')
+            # 三个框都清成 --（这里曾经只留了一个的旧引用，服务没起来就每秒抛异常）
+            for key, tile in self.pupil_tiles.items():
+                tile.set_unit('')
+                tile.set_value('--', note='接收线程没有起来' if key == 'avg' else '')
             if self.enabled:
                 self._set_state('启动失败', theme.PALETTE['red'])
                 self.hint.setText('接收线程没有起来：检查地址与端口是否可达'

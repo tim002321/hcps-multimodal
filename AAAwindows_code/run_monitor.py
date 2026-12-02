@@ -279,8 +279,9 @@ def main(argv: Optional[list] = None) -> int:
 
     # 时钟状态：查一次写进会话库（time_sync 表），界面也显示这一行。
     # 取不到就记 available=False，不编 0 —— 事后要能看出"当时到底是什么时钟状态"。
+    # 只查不写：启动就写 time_sync 会让"没采数据"的会话也留下一个库文件，
+    # 会话列表里出现一堆 0 MB 的幽灵会话。写入推迟到真正开始采集时（见 _log_clock_once）。
     clock_info = clock_sync.probe()
-    clock_sync.record(storage, clock_info)
     print('[时钟] {}'.format(clock_sync.describe(clock_info, cfg.clock_warn_sec)[0]), flush=True)
 
     if profile is not None:
