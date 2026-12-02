@@ -107,12 +107,18 @@ class EyePage(BasePage):
         head.addWidget(self.peer_label)
         self.content.addLayout(head)
 
-        # ---- 只给一个数：瞳孔直径 ----
-        # 现场只关心这个值，所以只留这一块；连接统计与字段表收进「诊断」里默认不显示。
-        self.pupil_tile = StatTile('瞳孔直径', 'mm', '--', theme.PALETTE['blue'],
-                                   note='等待数据')
-        self.pupil_tile.setMaximumHeight(theme.scaled(76))
-        self.content.addWidget(self.pupil_tile)
+        # ---- 瞳孔：左眼 / 右眼 / 平均，三个数并排 ----
+        # 现场看的就是这三个值；连接统计与字段表收进「诊断」里默认不显示。
+        pupil_row = QHBoxLayout()
+        pupil_row.setSpacing(8)
+        self.pupil_tiles: Dict[str, StatTile] = {}
+        for key, title in (('left', '左眼瞳孔'), ('right', '右眼瞳孔'), ('avg', '平均瞳孔')):
+            tile = StatTile(title, 'mm', '--', theme.PALETTE['blue'],
+                            note='等待数据' if key == 'avg' else '')
+            tile.setMaximumHeight(theme.scaled(78))
+            pupil_row.addWidget(tile, 1)
+            self.pupil_tiles[key] = tile
+        self.content.addLayout(pupil_row)
 
         # ---- 地址就在这一页改，不用退程序、也不用去翻 config.ini ----
         addr_card = Card('地址', '改完点「应用」：眼动仪会断开重连，服务器地址即时生效')
@@ -237,19 +243,20 @@ class EyePage(BasePage):
         stats = service.stats()
         transport = stats.get('transport', 'udp')
 
-        # ---- 只更新那一个数 ----
+        # ---- 三个数：左眼 / 右眼 / 平均（哪只眼无效，那只就显示 --） ----
         pupil = service.latest_pupil()
-        if pupil.get('avg') is None:
-            self.pupil_tile.set_unit('')
-            self.pupil_tile.set_value('--', note='无有效瞳孔值' if stats.get('received')
-                                      else '等待数据')
-        else:
-            self.pupil_tile.set_unit('mm')
-            left = '--' if pupil['left'] is None else '{:.2f}'.format(pupil['left'])
-            right = '--' if pupil['right'] is None else '{:.2f}'.format(pupil['right'])
-            self.pupil_tile.set_value(
-                '{:.2f}'.format(pupil['avg']),
-                note='左 {} / 右 {} mm　·　{:.1f} 帧/秒'.format(left, right, stats.get('rate', 0.0)))
+        for key in ('left', 'right', 'avg'):
+            tile = self.pupil_tiles[key]
+            value = pupil.get(key)
+            if value is None:
+                tile.set_unit('')
+                tile.set_value('--', note='无有效值' if key == 'avg' and stats.get('received')
+                              else ('等待数据' if key == 'avg' else ''))
+            else:
+                tile.set_unit('mm')
+                tile.set_value('{:.2f}'.format(value),
+                               note='{:.1f} 帧/秒'.format(stats.get('rate', 0.0))
+                               if key == 'avg' else None)
 
         # ---- 连接状态 ----
         connected = stats.get('connected') if transport == 'tcp' else stats.get('bound')
@@ -260,12 +267,12 @@ class EyePage(BasePage):
         else:
             self._set_state('未连接', theme.PALETTE['red'])
         self.hint.setText(stats.get('last_error') or '')
-        self.bind_label.setText(
-            '{} {}'.format('TCP' if transport == 'tcp' else 'UDP',
-                           '{}:{}'.format(stats['host'], stats['port'])
-                           if transport == 'tcp' else stats.get('port', '')))
+        # 目标地址已经在左边那行 addr_label 里了，这里只补连接状态，别重复一遍 ip
+        self.bind_label.setText('已连接' if connected else '')
         if stats.get('peer'):
             self.peer_label.setText('来源 ' + stats['peer'])
+        else:
+            self.peer_label.setText('')
 
         # ---- 诊断区（默认收起，勾了才算） ----
         if not self.show_diag.isChecked():
