@@ -117,6 +117,47 @@ class CameraWriter(threading.Thread):
         self.video: Optional[VideoRecorder] = None
         self.legacy_schema = False
         self.video_started_at = ''
+        # 换会话请求：采集线程只往队列塞帧，切换由写库线程在批次边界执行
+        self._pending_switch: Optional[dict] = None
+        self._switch_lock = threading.Lock()
+        self._insert_sql = ''
+
+    # ------------------------------------------------------------- 会话切换
+    def switch_session(self, db_path: str, frames_dir: Optional[str] = None,
+                       video_dir: Optional[str] = None) -> None:
+        """请求切到新会话（新库 + 新目录）。**不停止采集线程**。
+
+        实际动作由写库线程在下一批落盘之后执行：先把队列里剩的帧写完、
+        回填旧 camera_sessions 汇总、收尾旧 mp4、关旧库，再开新库、写新会话行。
+        采集线程（CameraCapture）只是继续往队列塞帧，完全感知不到——
+        换的是「往哪里存」，不是「从哪里取」，所以不会因为 DShow 重开掉一段数据。
+        """
+        with self._switch_lock:
+            self._pending_switch = {
+                'db_path': db_path,
+                'frames_dir': frames_dir,
+                'video_dir': video_dir,
+            }
+
+    def _take_switch(self) -> Optional[dict]:
+        with self._switch_lock:
+            target = self._pending_switch
+            self._pending_switch = None
+        return target
+
+    def _apply_switch(self, target: dict) -> None:
+        self.db_path = target['db_path']
+        self.frames_dir = target['frames_dir']
+        self.video_dir = target['video_dir']
+        self.frames = None
+        self.video = None
+        self.legacy_schema = False
+        self.session_id = None
+        self.video_started_at = ''
+        # 统计从 0 起：界面上「这场采到多少」指的就是单个会话
+        self.stats.update({'written': 0, 'dropped': 0, 'errors': 0, 'queue_max': 0,
+                           'video_frames': 0, 'video_ok': False, 'video_file': '',
+                           'video_error': ''})
 
     # ------------------------------------------------------------- 采集线程调用
     def submit(self, record: tuple) -> None:
@@ -129,7 +170,8 @@ class CameraWriter(threading.Thread):
         self.stats['queue_max'] = max(self.stats['queue_max'], self.queue.qsize())
 
     # ------------------------------------------------------------- 线程主体
-    def run(self) -> None:
+    def _open_session(self) -> None:
+        """开一个会话：建连接、建表、开照片目录与录像，写 camera_sessions 行。"""
         os.makedirs(os.path.dirname(os.path.abspath(self.db_path)) or '.', exist_ok=True)
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self.conn.execute('PRAGMA journal_mode=WAL')
@@ -164,12 +206,16 @@ class CameraWriter(threading.Thread):
         self.conn.commit()
 
         if self.legacy_schema:
-            insert_sql = ('INSERT INTO camera_frames (time, camera, frame_index, width, height, jpeg)'
-                          ' VALUES (?,?,?,?,?,?)')
+            self._insert_sql = ('INSERT INTO camera_frames'
+                                ' (time, camera, frame_index, width, height, jpeg)'
+                                ' VALUES (?,?,?,?,?,?)')
         else:
-            insert_sql = ('INSERT INTO camera_frames'
-                          ' (time, camera, frame_index, width, height, file_name)'
-                          ' VALUES (?,?,?,?,?,?)')
+            self._insert_sql = ('INSERT INTO camera_frames'
+                                ' (time, camera, frame_index, width, height, file_name)'
+                                ' VALUES (?,?,?,?,?,?)')
+
+    def run(self) -> None:
+        self._open_session()
 
         pending = []
         last_commit = time.time()
@@ -186,13 +232,27 @@ class CameraWriter(threading.Thread):
             if pending and (len(pending) >= self.batch_rows
                             or now - last_commit >= self.commit_interval
                             or (record is None and self._stop_event.is_set())):
-                self._flush(pending, insert_sql)
+                self._flush(pending, self._insert_sql)
                 pending = []
                 last_commit = now
+
+            # 换会话：先把手上这批写完，再收尾旧会话、开新会话。
+            # 采集线程不受影响，队列里的后续帧会落到新库里。
+            target = self._take_switch()
+            if target is not None:
+                if pending:
+                    self._flush(pending, self._insert_sql)
+                    pending = []
+                    last_commit = time.time()
+                self._finish()
+                self._apply_switch(target)
+                self._open_session()
+                print('[摄像头] 已切到新会话库 {}'.format(self.db_path), flush=True)
+
             if record is None and self._stop_event.is_set() and self.queue.empty():
                 break
         if pending:
-            self._flush(pending, insert_sql)
+            self._flush(pending, self._insert_sql)
         self._finish()
 
     # ------------------------------------------------------------- 写库线程内部
@@ -491,6 +551,21 @@ class CameraService:
         if self.capture.is_alive():
             self.capture.join(3.0)
         self.writer.stop()
+
+    def switch_session(self, db_path: str) -> str:
+        """换会话库：只换「往哪里写」，不重开摄像头设备。
+
+        照片/视频目录跟着新库路径重新推导（见 core/media_paths.py），
+        切换动作由写库线程在批次边界执行，采集线程不受影响。
+        """
+        frames_dir = media.frames_dir(db_path)
+        video_dir = media.video_dir(db_path) if self.config.get('video', True) else ''
+        self.writer.switch_session(db_path, frames_dir=frames_dir, video_dir=video_dir)
+        self.db_path = db_path
+        self.frames_dir = frames_dir
+        self.video_dir = video_dir
+        self.started_at = time.time()
+        return db_path
 
     def latest_frame(self):
         return self.capture.latest_frame()

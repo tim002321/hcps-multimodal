@@ -7,6 +7,33 @@
 
 ---
 
+## 2026-12-02
+
+### 源码回退到 2026-11-15 打包基线
+
+整份代码回到 `pack-20261115`（提交 `58887f9`，即现场在用的 `HcpsMonitor.exe` 对应源码），
+试验机线上的重构、`dashboard`、`ppg_pipeline`、`eye_tool` 等子项目不再出现在本分支，
+需要时用标签 `trial-20261201` 取回。
+
+### 新增：运行中切换会话（换人不重启，设备与摄像头不断）
+
+从试验机线回植（原提交 `0ee18b6`），按基线的照片/视频落盘方式重写。
+
+| 改动 | 说明 |
+|---|---|
+| `core/writer_thread.py` | 新增 `SensorWriter.drain()`：队尾插哨兵，等到它执行完说明前面的入库任务都已落地，切换会话前必须调，否则关旧库时队列里那批会丢 |
+| `devices/camera_receiver.py` | `CameraWriter` 拆出 `_open_session()` / 保留 `_finish()`，新增 `switch_session()`：只挂待切换标记，写库线程在批次边界收尾旧会话（回填 `camera_sessions`、关旧 mp4、关库）再开新库；`CameraService.switch_session()` 按新库路径重新推导 `frames/`、`video/` |
+| `ui/window.py` | 顶栏新增「切换会话」（仅采集段显示）→ 复用 `ProfileDialog` 填新的人员/任务 → 热切换并弹窗告知新目录；底部「库路径 \| 被试 \| 总线」改为 `_refresh_session_info()` 可刷新；切换后清空实时曲线并重记采集基线 |
+| `tools/camera/test_switch_session.py` | 新增回归测试 15 项：两个会话的帧索引、`camera_sessions` 收尾、照片与 mp4 分目录、存储换库不串写 |
+
+**关键约束**：切换只换「往哪里存」，不换「从哪里取」。BLE 接收线程与摄像头采集线程全程不重启，
+换库动作提交进同一个写库队列，天然与入库串行，不会写串库；摄像头不重开设备，避免 DShow 独占导致 1~6 秒空档。
+
+**验证**：`tools/camera/test_switch_session.py` 15/15；`tools/db/test_empty_db.py` 27/27；
+离屏构造主窗口并连续切换，旧库 5 行、新库 5 行，互不覆盖。
+
+---
+
 ## 2026-11-21
 
 ### 新增：心电贴诊断与检测工具（独立运行，不改主程序）
