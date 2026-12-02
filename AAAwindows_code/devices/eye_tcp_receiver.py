@@ -141,9 +141,13 @@ class EyeTcpReceiver(threading.Thread):
 
     def __init__(self, recorder=None, host: str = '192.168.2.98', port: int = 7901,
                  status=None, debug: bool = False, idle_warn_sec: float = 10.0,
-                 connect_timeout: float = 5.0):
+                 connect_timeout: float = 5.0, writer=None):
         super().__init__(name='eye-tcp-receiver', daemon=True)
         self.recorder = recorder
+        # 写库线程（core.writer_thread.SensorWriter）。给了就 submit 进队列，
+        # 不再由本线程直接碰 SQLite —— 118 Hz 直写会和心电/手环抢同一个连接，
+        # 换会话时还可能撞上 close()。没给则退回直写（离线工具/测试用）。
+        self.writer = writer
         self.host = host
         self.port = int(port)
         self.status = status
@@ -307,14 +311,21 @@ class EyeTcpReceiver(threading.Thread):
                 del self._rate_window[:200]
 
         if self.recorder is not None:
-            try:
-                self.recorder.record_eye_tcp(row, ts=now_str())
+            ts = now_str()
+            if self.writer is not None:
+                # 与心电/手环同一条写库队列：串行执行，天然与「切换会话」的换库互斥
+                self.writer.submit(lambda row=row, ts=ts: self.recorder.record_eye_tcp(row, ts))
                 with self._lock:
                     self.written += 1
-            except Exception as exc:                     # noqa: BLE001 - 写库失败不拖垮收流
-                with self._lock:
-                    self.write_errors += 1
-                print('[眼动-TCP] 写库失败：{}'.format(exc), flush=True)
+            else:
+                try:
+                    self.recorder.record_eye_tcp(row, ts=ts)
+                    with self._lock:
+                        self.written += 1
+                except Exception as exc:                 # noqa: BLE001 - 写库失败不拖垮收流
+                    with self._lock:
+                        self.write_errors += 1
+                    print('[眼动-TCP] 写库失败：{}'.format(exc), flush=True)
 
         if self.debug:
             pupil = self._last_pupil

@@ -25,6 +25,8 @@ from core.db_storage import DataRecorder
 ECG_RATE = 250.0
 RESP_RATE = 25.0
 ECG_ACCEL_RATE = 50.0
+# 眼动：设备实测 118 Hz，取 120 做缺省（回放时按实际帧率估，见 PlaybackPage.on_data）
+PUPIL_RATE = 120.0
 
 
 class LiveBuffers:
@@ -43,6 +45,8 @@ class LiveBuffers:
             axis: deque(maxlen=int(20 * ppg_seconds)) for axis in 'xyz'}
         self.gsr: Deque[float] = deque(maxlen=int(10 * gsr_seconds))
         self.temp: Deque[float] = deque(maxlen=600)
+        # 瞳孔直径（mm，左右平均）：眼动 118 Hz，12 秒窗约 1400 点
+        self.pupil: Deque[float] = deque(maxlen=int(PUPIL_RATE * ecg_seconds))
 
         self.skin_temp: Optional[float] = None
         self.battery: Optional[Dict[str, Any]] = None
@@ -56,6 +60,7 @@ class LiveBuffers:
         self.ppg_samples = 0
         self.gsr_packets = 0
         self.gsr_samples = 0
+        self.pupil_samples = 0
         self.bracelet_packets = 0
         self.packet_loss = 0
         self.bad_packets = 0
@@ -129,6 +134,19 @@ class LiveBuffers:
             if decoded.get('电量'):
                 self.battery = dict(decoded['电量'])
 
+    def publish_eye(self, decoded: Dict[str, Any], ts: Optional[str] = None) -> None:
+        """眼动一帧：只要瞳孔直径（mm，左右平均）。
+
+        眼动仪还发注视点/AOI/IMU，但界面这一版只显示瞳孔，其余字段留在库里；
+        `PUPIL` 为 None（设备给 -1）时直接丢弃，不往曲线里塞 0。
+        """
+        value = decoded.get('PUPIL')
+        if value is None:
+            return
+        with self.lock:
+            self.pupil.append(float(value))
+            self.pupil_samples += 1
+
     def publish_camera_frame(self, jpeg: bytes, frame_index: int, stamp: str = '') -> None:
         """摄像头帧（回放时从同一个会话库里读出来的）。"""
         with self.lock:
@@ -151,6 +169,7 @@ class LiveBuffers:
                 'bracelet_accel': {axis: self._arr(values)
                                    for axis, values in self.bracelet_accel.items()},
                 'gsr': self._arr(self.gsr),
+                'pupil': self._arr(self.pupil),
                 'temp': self._arr(self.temp),
                 'skin_temp': self.skin_temp,
                 'battery': dict(self.battery) if self.battery else None,
@@ -163,6 +182,7 @@ class LiveBuffers:
                     'ppg_samples': self.ppg_samples,
                     'gsr_packets': self.gsr_packets,
                     'gsr_samples': self.gsr_samples,
+                    'pupil_samples': self.pupil_samples,
                     'bracelet_packets': self.bracelet_packets,
                     'packet_loss': self.packet_loss,
                 },
@@ -175,7 +195,7 @@ class LiveBuffers:
 
     def reset(self) -> None:
         with self.lock:
-            for values in (self.ecg, self.resp, self.gsr, self.temp):
+            for values in (self.ecg, self.resp, self.gsr, self.temp, self.pupil):
                 values.clear()
             for values in self.ecg_accel.values():
                 values.clear()

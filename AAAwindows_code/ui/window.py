@@ -31,7 +31,8 @@ from core.device_status import STATE_TEXT, DeviceStatus
 from devices.camera_receiver import CameraService
 from ui import theme
 from ui.base import BasePage, CHART_COLORS, ChannelGridPage, ac_couple
-from ui.buffers import (ECG_ACCEL_RATE, ECG_RATE, RESP_RATE, LiveBuffers, ecg_signal_quality,
+from ui.buffers import (ECG_ACCEL_RATE, ECG_RATE, PUPIL_RATE, RESP_RATE, LiveBuffers,
+                        ecg_signal_quality,
                         estimate_heart_rate, estimate_resp_rate, resp_has_signal)
 from ui.pages_extra import AnalysisPage, EmgPage, EyePage, RecognizePage
 from ui.profile import DATA_DEVICES
@@ -476,6 +477,7 @@ class StatusPage(BasePage):
         'gsr':     ('皮电 GSR',  'ADC', [('GSR', '#B388FF')]),
         'b_temp':  ('肤温',      '℃',   [('肤温', '#FFD700')]),
         'battery': ('电量',      '%',   [('电量', '#00D0FF')]),
+        'eye':     ('瞳孔直径',   'mm',  [('PUPIL', '#FFB300')]),
     }
 
     # 右上角那个数字各是什么意思，悬停说明
@@ -490,6 +492,8 @@ class StatusPage(BasePage):
         'gsr': '右上角是最近一个皮电采样值（原始刻度，不是 μS）',
         'b_temp': '右上角是手环测到的肤温',
         'battery': '右上角是手环电量百分比',
+        'eye': '右上角是最近一帧的瞳孔直径（左右眼有效值的平均）；'
+               '设备只给瞳孔时注视点曲线为空属正常',
     }
 
     def build(self) -> None:
@@ -1115,10 +1119,12 @@ class PlaybackPage(BasePage):
         fs_ecg = self._rate((rates.get('ecg_samples') or 0) / speed, 50, 1000, ECG_RATE)
         ppg_rate = self._rate((rates.get('ppg_points') or 0) / speed, 50, 1000, 250.0)
         gsr_rate = self._rate((rates.get('gsr') or 0) / speed, 1, 30, 10.0)
+        pupil_rate = self._rate((rates.get('pupil') or 0) / speed, 20, 200, PUPIL_RATE)
         b_accel_rate = self._rate((rates.get('bracelet_accel') or 0) / speed, 5, 100, 20.0)
         end_ecg = counters.get('ecg_samples', 0) / fs_ecg
         end_ppg = counters.get('ppg_samples', 0) / ppg_rate
         end_gsr = counters.get('gsr_samples', 0) / gsr_rate
+        end_pupil = (counters.get('pupil_samples', 0) / pupil_rate) if pupil_rate else 0.0
 
         for key, panel in self._charts.items():
             try:
@@ -1136,6 +1142,10 @@ class PlaybackPage(BasePage):
                         panel.set_series(axis, accel.get(axis.lower(), ()), ECG_ACCEL_RATE,
                                          end_time=end_ecg)
                     panel.set_value(self._fmt_norm(accel))
+                elif key == 'eye':
+                    pupil = snapshot.get('pupil') or []
+                    panel.set_series('PUPIL', pupil, pupil_rate, end_time=end_pupil)
+                    panel.set_value(self._fmt_latest(pupil, 2))
                 elif key == 'temp':
                     temp = snapshot['temp']
                     # 每个心电贴包带 1 个温度值，包率 3.125/s → 约 3.1Hz。
@@ -2475,6 +2485,8 @@ class MonitorWindow(QMainWindow):
                                - self._prev_counters.get('ppg_samples', 0)) / dt,
                 'gsr': (counters.get('gsr_samples', 0)
                         - self._prev_counters.get('gsr_samples', 0)) / dt,
+                'pupil': (counters.get('pupil_samples', 0)
+                          - self._prev_counters.get('pupil_samples', 0)) / dt,
             }
         self._prev_counters = dict(counters)
         self._last_tick = now

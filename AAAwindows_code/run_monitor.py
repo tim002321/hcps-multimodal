@@ -304,11 +304,11 @@ def main(argv: Optional[list] = None) -> int:
             return
         if getattr(cfg, 'eye_transport', 'udp') == 'tcp':
             service = EyeTcpReceiver(recorder=recorder, host=cfg.eye_tcp_host,
-                                     port=cfg.eye_tcp_port, status=status,
+                                     port=cfg.eye_tcp_port, status=status, writer=writer,
                                      debug=cfg.eye_debug, idle_warn_sec=cfg.eye_idle_warn)
         else:
             service = EyeReceiver(recorder=recorder, port=cfg.eye_udp_port,
-                                  bind_host=cfg.eye_bind, status=status,
+                                  bind_host=cfg.eye_bind, status=status, writer=writer,
                                   debug=cfg.eye_debug, idle_warn_sec=cfg.eye_idle_warn)
         eye_holder['service'] = service
         service.start()

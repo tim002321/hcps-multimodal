@@ -26,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, ROOT)
 
 from core.db_storage import SensorDB                      # noqa: E402
+from core.writer_thread import SensorWriter               # noqa: E402
 from devices.eye_tcp_receiver import EyeTcpReceiver, frame_of  # noqa: E402
 
 PASSED = []
@@ -118,6 +119,50 @@ class FakeServer(threading.Thread):
             pass
 
 
+def test_writer_queue(tmp: str) -> None:
+    """眼动入库要走写库队列：118 Hz 直写会和心电/手环抢同一个连接。"""
+    print('\n[3] 写入队列：数据由 writer 线程落库，收流线程不碰 SQLite')
+    storage = SensorDB(data_dir=tmp, session_subdir='eye/队列_20261202')
+
+    class Recorder:
+        def __init__(self, db):
+            self.storage = db
+
+        def record_eye_tcp(self, row, ts=None):
+            self.storage.insert('eye_data', dict(row), ts)
+
+        def flush(self):
+            self.storage.commit()
+
+    recorder = Recorder(storage)
+    writer = SensorWriter(recorder, flush_interval=0.2)
+    writer.start()
+
+    server = FakeServer(count=20)
+    server.start()
+    receiver = EyeTcpReceiver(recorder=recorder, writer=writer,
+                              host='127.0.0.1', port=server.port)
+    receiver.start()
+    deadline = time.time() + 8
+    while time.time() < deadline and receiver.stats()['received'] < 20:
+        time.sleep(0.1)
+    stats = receiver.stats()
+    writer.drain()
+    writer.stop()
+    receiver.stop()
+    server.stop()
+
+    check('收满 20 帧', stats['received'] == 20, str(stats['received']))
+    check('提交了 20 次入库', stats['written'] == 20, str(stats['written']))
+    storage.commit()
+    conn = sqlite3.connect(storage.db_path)
+    try:
+        rows = conn.execute('SELECT COUNT(*) FROM eye_data').fetchone()[0]
+    finally:
+        conn.close()
+    check('队列落库 20 行', rows == 20, str(rows))
+
+
 def test_receiver_end_to_end(tmp: str) -> None:
     print('\n[2] 端到端：半包拼接 + 入库行数')
     storage = SensorDB(data_dir=tmp, session_subdir='eye/测试_20261202')
@@ -174,6 +219,7 @@ def main() -> int:
     try:
         test_frame_mapping()
         test_receiver_end_to_end(tmp)
+        test_writer_queue(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

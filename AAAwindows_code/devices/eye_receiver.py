@@ -34,9 +34,11 @@ class EyeReceiver(threading.Thread):
 
     def __init__(self, recorder=None, port: int = 8003, bind_host: str = '0.0.0.0',
                  status=None, debug: bool = False, idle_warn_sec: float = 10.0,
-                 max_buffer: int = 65535, report_interval: float = 1.0):
+                 max_buffer: int = 65535, report_interval: float = 1.0, writer=None):
         super().__init__(name='eye-receiver', daemon=True)
         self.recorder = recorder
+        # 写库线程；给了就入队（与心电/手环串行），没给则本线程直写（工具/测试）
+        self.writer = writer
         self.port = int(port)
         self.bind_host = bind_host
         self.status = status
@@ -212,6 +214,12 @@ class EyeReceiver(threading.Thread):
             self._last_frame = frame
 
         if self.recorder is not None:
+            if self.writer is not None:
+                self.writer.submit(lambda frame=frame: self.recorder.record_eye(frame))
+                with self._lock:
+                    self.written += 1
+                self._report()
+                return
             try:
                 if self.recorder.record_eye(frame):
                     with self._lock:

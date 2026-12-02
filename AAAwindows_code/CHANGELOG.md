@@ -76,6 +76,29 @@ configparser 写一遍会把注释全丢掉。所以写回是「按行替换目�
 **验证**：`tools/test_network_settings.py` 20/20；页面级联调（临时配置文件）确认
 `cfg`/状态栏/ini 三处同步、真实 config 未被改动、注释 72 行不变；对话框与页面布局截图核对过。
 
+### 回放支持瞳孔直径 + 眼动入库改走写库队列
+
+两件事一起做，因为都动到眼动这条链路。
+
+**1）回放与选段能看到瞳孔**
+
+| 改动 | 说明 |
+|---|---|
+| `ui/replay.py` | `REPLAY_SOURCES` 新增 `('eye', '瞳孔直径', 'eye_data', '眼动仪')`；新增 `_pupil_of()`：一行 JSON 取 `left_pupil`/`right_pupil` 的有效值求平均，两眼都无效（设备给 -1）就丢弃；`load_db_packets` 产出 `kind='eye'` 的包；播放器分发到 `publish_eye` |
+| `ui/buffers.py` | 新增 `pupil` 缓冲（120 Hz × 12 s）、`publish_eye()`、`pupil_samples` 计数、`snapshot['pupil']`、`reset()` 清理 |
+| `ui/window.py` | `REPLAY_CHARTS` 新增「瞳孔直径 / mm」；`PlaybackPage.on_data` 按实际帧率估算时间轴（沿用 GSR 那套 `rate/end_time` 口径，倍速自动折算）；`_on_tick` 增加 `pupil` 速率 |
+| `tools/test_replay_eye.py` | 新增 11 项：选段列表能列出、载入 3 包（无效帧丢弃）、左右取平均、不勾不载、建图与喂数不抛异常 |
+
+**2）眼动不再自己直连 SQLite**
+
+`EyeTcpReceiver` / `EyeReceiver` 新增 `writer` 参数：给了就把每帧 `submit` 进写库队列，与心电/手环串行执行；没给（工具、测试）才退回直写。
+原因有两个：118 Hz 直写会与写库线程抢同一个连接（`SensorDB.insert` 无锁、共享 `_conn`）；
+「切换会话」时旧库在写库线程里 `close()`，眼动线程若正好写入会 `_connect()` 回旧库，把数据写进已关闭的会话。
+
+**验证**：`test_eye_tcp` 17/17（新增「写入队列落库 20 行」）、`test_replay_eye` 11/11、
+`test_eye_protocol` 42/42、`test_network_settings` 20/20、`test_empty_db` 27/27、`test_switch_session` 15/15；
+真实窗口回放一段合成瞳孔数据，曲线与右上角读数（2.92 mm）正常。
+
 ---
 
 ## 2026-11-21

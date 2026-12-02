@@ -31,6 +31,9 @@ ECG_TABLES = {
     'accel': 'triaxial_data',
     'temp': 'temperature_data',
 }
+EYE_TABLES = {
+    'eye': 'eye_data',
+}
 BRACELET_TABLES = {
     'ppg': 'bracelet_ppg_data',
     'accel': 'bracelet_accel_data',
@@ -52,6 +55,7 @@ REPLAY_SOURCES: List[Tuple[str, str, str, str]] = [
     ('gsr',     '皮电 GSR',     BRACELET_TABLES['gsr'],     '手环'),
     ('b_temp',  '肤温',        BRACELET_TABLES['temp'],    '手环'),
     ('battery', '电量',        BRACELET_TABLES['battery'], '手环'),
+    ('eye',     '瞳孔直径',     EYE_TABLES['eye'],          '眼动仪'),
     ('camera',  '摄像头帧',     'camera_frames',            '摄像头'),
 ]
 
@@ -117,6 +121,7 @@ INSTRUMENTS: List[Tuple[str, str, List[str]]] = [
     ('bracelet', '手环', [BRACELET_TABLES['ppg'], BRACELET_TABLES['accel'],
                         BRACELET_TABLES['gsr'], BRACELET_TABLES['temp'],
                         BRACELET_TABLES['battery']]),
+    ('eye', '眼动仪', [EYE_TABLES['eye']]),
     ('camera', '摄像头', ['camera_frames']),
 ]
 
@@ -330,6 +335,25 @@ def _load_groups(conn: sqlite3.Connection, table: str) -> Dict[str, List[Any]]:
     return groups
 
 
+def _pupil_of(values: List[Any]) -> Optional[float]:
+    """从 eye_data 一行的 JSON 里取瞳孔（左右有效值的平均）。
+
+    两条接入路线（TCP 26 字段 / UDP 15 项）落库时都归一到 `left_pupil` /
+    `right_pupil`，所以这里不用区分；两个都无效（设备给 -1，入库为 None）返回 None。
+    """
+    for item in values:
+        if isinstance(item, dict):
+            numbers = [float(item[key]) for key in ('left_pupil', 'right_pupil')
+                       if isinstance(item.get(key), (int, float))]
+        elif isinstance(item, (int, float)):
+            numbers = [float(item)]
+        else:
+            continue
+        if numbers:
+            return sum(numbers) / len(numbers)
+    return None
+
+
 def load_db_packets(db_path: str, limit_seconds: Optional[float] = None,
                     include: Optional[Any] = None,
                     time_range: Optional[Tuple[float, float]] = None
@@ -353,6 +377,7 @@ def load_db_packets(db_path: str, limit_seconds: Optional[float] = None,
         btemp_groups = _load_groups(conn, BRACELET_TABLES['temp']) if 'b_temp' in want else empty
         battery_groups = (_load_groups(conn, BRACELET_TABLES['battery'])
                           if 'battery' in want else empty)
+        eye_groups = _load_groups(conn, EYE_TABLES['eye']) if 'eye' in want else empty
         tables = _tables(conn)
         # 摄像头帧只取"引用"，图片等回放真正用到时再逐帧读盘（见 camera_frame_refs）
         has_camera = 'camera' in want and 'camera_frames' in tables
@@ -396,6 +421,10 @@ def load_db_packets(db_path: str, limit_seconds: Optional[float] = None,
         packets.append((_to_epoch(ts), 'bracelet', {'肤温': values[0]}))
     for ts, values in sorted(battery_groups.items()):
         packets.append((_to_epoch(ts), 'bracelet', {'电量': values[0]}))
+    for ts, values in sorted(eye_groups.items()):
+        pupil = _pupil_of(values)
+        if pupil is not None:
+            packets.append((_to_epoch(ts), 'eye', {'PUPIL': pupil}))
     for ref in camera_refs:
         packets.append((_to_epoch(ref['time']), 'camera', ref))
 
@@ -617,6 +646,8 @@ class ReplayPlayer(threading.Thread):
                     self.buffers.publish_ecg(decoded)
                 elif kind == 'bracelet':
                     self.buffers.publish_bracelet(decoded)
+                elif kind == 'eye':
+                    self.buffers.publish_eye(decoded)
                 elif kind == 'camera':
                     # 新库只存文件名：真正播到这一帧才读盘，避免整库图片常驻内存。
                     # 文件被删或挪走时给空帧，回放继续，不中断。
