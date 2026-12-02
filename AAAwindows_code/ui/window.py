@@ -112,14 +112,31 @@ class PrepPage(BasePage):
         self.content.addLayout(banner_row)
 
         # 本机时钟一行：协议 1.2a-6 要的可核查口径，偏差超阈值标红
+        clock_row = QHBoxLayout()
+        clock_row.setSpacing(8)
         self.clock_label = label('', 'CardHint')
         self.clock_label.setWordWrap(True)
-        self.content.addWidget(self.clock_label)
+        clock_row.addWidget(self.clock_label, 1)
+        self.resync_button = QPushButton('立即校时')
+        self.resync_button.setToolTip('调用 w32tm /resync 让系统时间立即同步一次'
+                                      '（需要 Windows Time 服务在运行，通常要管理员权限）')
+        self.resync_button.clicked.connect(self._resync_clock)
+        clock_row.addWidget(self.resync_button, 0)
+        self.content.addLayout(clock_row)
         self._refresh_clock()
 
         self.forward_label = label('', 'CardHint')
         self.content.addWidget(self.forward_label)
         self._refresh_forward()
+
+        # 延时统计（协议 1.2a-9）：平台内部各段 p95，口径写在提示里
+        self.latency_label = label('', 'CardHint')
+        self.latency_label.setWordWrap(True)
+        self.latency_label.setToolTip(
+            '平台内部延时：采集回调入队 → 写库线程执行 → 落库，以及转发投递 → 链路写出。\n'
+            '不含设备采集、无线传输与机载记录系统的处理时间。')
+        self.content.addWidget(self.latency_label)
+        self._refresh_latency()
 
         self.device_items = list(self.DEVICES)
 
@@ -186,21 +203,55 @@ class PrepPage(BasePage):
     def _refresh_forward(self) -> None:
         forwarder = getattr(self.window_ref, 'forwarder', None)
         if forwarder is None:
-            self.forward_label.setText('422 转发：未启用（config.ini [forward] enabled=false）')
+            self.forward_label.setText('数据转发：未启用（config.ini [forward] enabled=false）')
             self.forward_label.setStyleSheet(
                 'color: {};'.format(theme.PALETTE['text_faint']))
             return
         stats = forwarder.stats()
         level = theme.PALETTE['text_dim'] if stats['connected'] else theme.PALETTE['amber']
         self.forward_label.setText(
-            '422 转发：{} @ {} 已发 {} 帧 / 丢 {} / 错 {}（限速 {:g} 帧/秒）'.format(
-                stats['port'], stats['baud'], stats['sent'], stats['dropped'],
+            '数据转发：{} 已发 {} 帧 / 丢 {} / 错 {}（限速 {:g} 帧/秒）'.format(
+                stats.get('target') or stats['port'], stats['sent'], stats['dropped'],
                 stats['errors'], stats['hz']))
         self.forward_label.setStyleSheet('color: {};'.format(level))
+
+    def _resync_clock(self) -> None:
+        """手动校时：失败要把原因原样告诉用户（服务没开 / 没权限是两个最常见原因）。"""
+        from core import clock_sync
+
+        answer = QMessageBox.question(
+            self, '立即校时',
+            '将调用系统命令让本机时间立即与时间源同步。\n'
+            '需要 Windows Time 服务在运行，通常还需要管理员权限。\n\n继续？',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        ok, detail = clock_sync.resync()
+        if self.window_ref is not None:
+            self.window_ref.clock_info = clock_sync.probe()
+        self._refresh_clock()
+        if ok:
+            QMessageBox.information(self, '校时完成', detail)
+        else:
+            QMessageBox.warning(self, '校时失败', detail)
+
+    def _refresh_latency(self) -> None:
+        from core import latency
+
+        summary = latency.LATENCY.summary()
+        text = latency.describe(summary)
+        worst = latency.LATENCY.worst_p95()
+        color = theme.PALETTE['text_dim']
+        if worst is not None and worst >= 50.0:
+            color = theme.PALETTE['red']
+        self.latency_label.setText(text)
+        self.latency_label.setStyleSheet('color: {};'.format(color))
 
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
         if hasattr(self, 'forward_label'):
             self._refresh_forward()
+        if hasattr(self, 'latency_label'):
+            self._refresh_latency()
 
     def _connect(self) -> None:
         try:
@@ -938,6 +989,44 @@ class StatusPage(BasePage):
         """回放页里的「进入分析」按钮。"""
         self.confirm_selection()
 
+    def _ask_export_tables(self, db_path: str):
+        """勾选要导出的表；返回表名列表，取消返回 None，全不选返回 []。"""
+        from PyQt5.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QVBoxLayout)
+
+        from core.export_session import list_export_tables
+
+        tables = list_export_tables(db_path)
+        if not tables:
+            QMessageBox.information(self, '没有可导出的数据', '这个会话库里没有数据表。')
+            return None
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle('选择要导出的数据')
+        dialog.setMinimumWidth(theme.scaled(360))
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(4)
+        layout.addWidget(label('勾选本次要导出的模态（默认全选）：', 'CardHint'))
+
+        boxes = []
+        for name, title, count in tables:
+            box = QCheckBox('{}　{} 行'.format(title, count))
+            box.setChecked(True)
+            box.setProperty('table', name)
+            layout.addWidget(box)
+            boxes.append(box)
+
+        only_buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        only_buttons.button(QDialogButtonBox.Ok).setText('下一步：选目录')
+        only_buttons.button(QDialogButtonBox.Cancel).setText('取消')
+        only_buttons.accepted.connect(dialog.accept)
+        only_buttons.rejected.connect(dialog.reject)
+        layout.addWidget(only_buttons)
+
+        if dialog.exec_() != QDialog.Accepted:
+            return None
+        return [box.property('table') for box in boxes if box.isChecked()]
+
     def _export_session(self) -> None:
         """把选中的会话导出：每模态 CSV + 一个 Excel + meta.json。"""
         from PyQt5.QtWidgets import QFileDialog
@@ -948,11 +1037,15 @@ class StatusPage(BasePage):
         if not path or not os.path.exists(path):
             self.replay_info.setText('没有可导出的会话')
             return
+        # 先选要导哪几张表（协议 1.2a-7 的「按模态分别导出/组合导出」）
+        chosen = self._ask_export_tables(path)
+        if chosen is None:                       # 用户取消
+            return
         out_dir = QFileDialog.getExistingDirectory(self, '选择导出目录', DATA_DIR)
         if not out_dir:
             return
         try:
-            report = export_session(path, out_dir)
+            report = export_session(path, out_dir, include=chosen)
         except Exception as exc:                          # noqa: BLE001
             QMessageBox.warning(self, '导出失败', str(exc))
             return
@@ -2585,6 +2678,14 @@ class MonitorWindow(QMainWindow):
         self._last_tick = now
         snapshot['rates'] = rates
         self.last_rates = rates
+
+        # 每 30 秒把延时统计写一行进会话库，事后可对着测试记录复算
+        self._latency_ticks = getattr(self, '_latency_ticks', 0) + 1
+        if self._latency_ticks % 30 == 0:
+            from core import latency
+            storage = self._storage()
+            if storage is not None:
+                latency.record_to(storage)
         for page in self.pages:
             page.on_tick(snapshot)
 

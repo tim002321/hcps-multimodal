@@ -463,7 +463,7 @@ class AnalysisPage(BasePage):
     DEFAULT_MODEL = 'physio'
 
     # 生理指标分析覆盖的三路信号（顺序即结果表的显示顺序）
-    SECTIONS = ('心电', '手环PPG', '皮电GSR')
+    SECTIONS = ('心电', '手环PPG', '皮电GSR', '体温', '眼动', '表情')
 
     def build(self) -> None:
         self.packets: List[tuple] = []
@@ -752,7 +752,17 @@ class AnalysisPage(BasePage):
         start, end = self._selected_range()
 
         preset = self.preset_combo.currentData() or 'standard'
-        result = analyze_packets(self.packets, start, end, preset=preset)
+        # 哈欠事件不在 packets 里（它在 yawn_events 表），单独读一次；
+        # None = 该库没有这张表（旧版本录制），界面会显示「没有记录」而不是 0 次
+        events = None
+        path = self.session_combo.currentData()
+        if path:
+            try:
+                events = load_yawn_events(path)
+            except Exception:                          # noqa: BLE001
+                events = None
+        result = analyze_packets(self.packets, start, end, preset=preset,
+                                 yawn_events=events)
         self.last_result = result
         rows = self._physio_rows(result)
         self._fill_rows(rows)

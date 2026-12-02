@@ -128,7 +128,7 @@ def test_writer_queue(tmp: str) -> None:
         def __init__(self, db):
             self.storage = db
 
-        def record_eye_tcp(self, row, ts=None):
+        def record_eye_tcp(self, row, ts=None, enqueued_at=None):
             self.storage.insert('eye_data', dict(row), ts)
 
         def flush(self):
@@ -171,7 +171,7 @@ def test_receiver_end_to_end(tmp: str) -> None:
         def __init__(self, db):
             self.storage = db
 
-        def record_eye_tcp(self, row, ts=None):
+        def record_eye_tcp(self, row, ts=None, enqueued_at=None):
             self.storage.insert('eye_data', dict(row), ts)
 
     recorder = Recorder(storage)
