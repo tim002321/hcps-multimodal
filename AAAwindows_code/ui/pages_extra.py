@@ -104,6 +104,10 @@ class EyePage(BasePage):
         head.addStretch(1)
         self.peer_label = label('', 'CardHint')
         head.addWidget(self.peer_label)
+        self.net_button = QPushButton('改地址')
+        self.net_button.setToolTip('改眼动仪地址与服务器地址，写回 config.ini')
+        self.net_button.clicked.connect(self.window_ref.open_network_settings)
+        head.addWidget(self.net_button)
         self.content.addLayout(head)
 
         # ---- 只给一个数：瞳孔直径 ----

@@ -24,6 +24,7 @@ import os
 import sys
 import threading
 from dataclasses import replace
+from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
 
@@ -318,6 +319,18 @@ def main(argv: Optional[list] = None) -> int:
             current.stop()
             eye_holder['service'] = None
 
+    def restart_eye(host: str, port: int):
+        """网络设置里改了眼动仪地址：停旧线程、按新地址重来，返回新的服务对象。
+
+        Config 是 frozen dataclass，不能原地改字段，这里换一个新对象并 rebind，
+        保证后续任何再调用 start_eye() 的地方拿到的都是新地址。
+        """
+        nonlocal cfg
+        cfg = replace(cfg, eye_tcp_host=str(host), eye_tcp_port=int(port))
+        stop_eye()
+        start_eye()
+        return eye_holder['service']
+
     if args.no_eye:
         print('[眼动] 命令行指定 --no-eye，不启动接收', flush=True)
     elif not (cfg.eye_enabled or args.eye):
@@ -345,6 +358,7 @@ def main(argv: Optional[list] = None) -> int:
         ble_start=None if args.no_ble else start_ble,
         ble_stop=None if args.no_ble else stop_ble,
         eye_service=eye_holder['service'],
+        eye_restart=restart_eye,
         config=cfg,
     )
     window.show()
