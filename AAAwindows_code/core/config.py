@@ -101,8 +101,13 @@ class Config:
     # ---- 预留设备 ----
     emg_enabled: bool = False
     emg_stream: str = 'BLE_ExG5_TimeSeries'
-    # 眼动仪（aSeeStudio 字符串报文，UDP 一包一帧），解析见 devices/eye_protocol.py
+    # 眼动仪：两条接入路线，用 eye_transport 选
+    #   udp = aSeeStudio 往本机端口转发（15 项字符串数组，主程序被动收）
+    #   tcp = aSeeStudio 当服务端（26 字段 JSON 对象连写，主程序主动连）
     eye_enabled: bool = False
+    eye_transport: str = 'tcp'
+    eye_tcp_host: str = '192.168.2.98'
+    eye_tcp_port: int = 7901
     eye_udp_port: int = 8003
     eye_bind: str = '0.0.0.0'           # 监听地址；只想接本机填 127.0.0.1
     eye_idle_warn: float = 10.0         # 多久没数据就提示（秒）
@@ -180,6 +185,9 @@ class Config:
             emg_enabled=cp.getboolean('devices', 'emg_enabled', fallback=False),
             emg_stream=get('devices', 'emg_stream') or 'BLE_ExG5_TimeSeries',
             eye_enabled=cp.getboolean('devices', 'eye_enabled', fallback=False),
+            eye_transport=(get('devices', 'eye_transport') or 'tcp').strip().lower(),
+            eye_tcp_host=get('devices', 'eye_tcp_host') or '192.168.2.98',
+            eye_tcp_port=cp.getint('devices', 'eye_tcp_port', fallback=7901),
             eye_udp_port=cp.getint('devices', 'eye_udp_port', fallback=8003),
             eye_bind=get('devices', 'eye_bind') or '0.0.0.0',
             eye_idle_warn=cp.getfloat('devices', 'eye_idle_warn', fallback=10.0),

@@ -56,7 +56,9 @@ PAGE_SPECS = [
     ('bracelet',  '手环',       '采集',     'BraceletPage',  'bracelet'),
     ('camera',    '摄像头',     '采集',     'CameraPage',    'camera'),
     ('emg',       '表面肌电',   '采集',     'EmgPage',       'emg'),
-    ('eye',       '眼动仪',     '采集',     'EyePage',       'eye'),
+    # 眼动仪页不跟设备勾选走：接收线程由 config 的 eye_enabled 独立控制，
+    # 页面上只显示一个瞳孔直径（未启用时给开启提示），所以常驻注册。
+    ('eye',       '眼动仪',     '采集',     'EyePage',       None),
     ('status',    '回放与选段', '回放',     'StatusPage',    None),
     ('playback',  '回放观看',   '回放',     'PlaybackPage',  None),
     ('recognize', '实时结果',   '状态识别', 'RecognizePage', None),

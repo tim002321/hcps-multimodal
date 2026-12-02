@@ -100,6 +100,19 @@ class EyeReceiver(threading.Thread):
         with self._lock:
             return self._last_frame
 
+    def latest_pupil(self) -> Dict[str, Optional[float]]:
+        """左右瞳孔与平均值（只算有效的那几只眼）——界面只用这一个数。
+
+        与 TCP 路线的 `EyeTcpReceiver.latest_pupil()` 同名同结构，
+        `ui/pages_extra.EyePage` 不用判断是哪条线路。
+        """
+        frame = self.latest()
+        left = getattr(frame, 'left_pupil', None) if frame is not None else None
+        right = getattr(frame, 'right_pupil', None) if frame is not None else None
+        values = [v for v in (left, right) if v is not None]
+        return {'left': left, 'right': right,
+                'avg': (sum(values) / len(values)) if values else None}
+
     def _set_status(self, state: str, detail: str = '') -> None:
         if self.status is not None:
             self.status.set('eye', state, self.peer, detail)

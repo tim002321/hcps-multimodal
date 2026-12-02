@@ -96,13 +96,41 @@ class EyePage(BasePage):
         self.state_pill = pill('未启用' if not self.enabled else '等待数据',
                                theme.PALETTE['text_dim'], '#F0F0F0', '#B0B0B0')
         head.addWidget(self.state_pill)
-        head.addWidget(mono('UDP {}'.format(cfg.eye_udp_port)))
+        head.addWidget(mono('TCP {}:{}'.format(cfg.eye_tcp_host, cfg.eye_tcp_port)
+                            if getattr(cfg, 'eye_transport', 'udp') == 'tcp'
+                            else 'UDP {}'.format(cfg.eye_udp_port)))
         self.bind_label = label('', 'CardHint')
         head.addWidget(self.bind_label)
         head.addStretch(1)
         self.peer_label = label('', 'CardHint')
         head.addWidget(self.peer_label)
         self.content.addLayout(head)
+
+        # ---- 只给一个数：瞳孔直径 ----
+        # 现场只关心这个值，所以只留这一块；连接统计与字段表收进「诊断」里默认不显示。
+        self.pupil_tile = StatTile('瞳孔直径', 'mm', '--', theme.PALETTE['blue'],
+                                   note='等待数据')
+        self.pupil_tile.setMaximumHeight(theme.scaled(76))
+        self.content.addWidget(self.pupil_tile)
+
+        self.show_diag = QCheckBox('显示连接诊断（收包 / 解析 / 字段表）')
+        self.show_diag.setChecked(False)
+        self.show_diag.stateChanged.connect(self._toggle_diag)
+        self.content.addWidget(self.show_diag)
+
+        # 提示贴着复选框放：诊断区默认收起时，页面不会出现一大片空白再到底部才看到说明
+        self.hint = label('', 'CardHint')
+        self.hint.setWordWrap(True)
+        self.content.addWidget(self.hint)
+
+        if not self.enabled:
+            self.hint.setText('未启用：把 config.ini 的 [devices] eye_enabled 改成 true，'
+                              '或在启动命令后面加 --eye 临时打开。')
+
+        self.diag_box = QWidget()
+        diag_layout = QVBoxLayout(self.diag_box)
+        diag_layout.setContentsMargins(0, 0, 0, 0)
+        diag_layout.setSpacing(8)
 
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -113,7 +141,7 @@ class EyePage(BasePage):
             tile = StatTile(title, unit, '--', theme.PALETTE['text_dim'])
             row.addWidget(tile, 1)
             self.tiles[key] = tile
-        self.content.addLayout(row)
+        diag_layout.addLayout(row)
 
         card = Card('最新一帧字段')
         self.table = QTableWidget(len(FIELDS) + 1, 3)
@@ -143,29 +171,60 @@ class EyePage(BasePage):
         self.table.setItem(aoi_index, 2, self._aoi_cell)
         self.table.resizeRowsToContents()
         card.body.addWidget(self.table)
-        self.content.addWidget(card, 1)
-
-        self.hint = label('', 'CardHint')
-        self.hint.setWordWrap(True)
-        self.content.addWidget(self.hint)
-
-        if not self.enabled:
-            self.hint.setText('未启用：把 config.ini 的 [devices] eye_enabled 改成 true，'
-                              '或在启动命令后面加 --eye 临时打开。')
-
+        diag_layout.addWidget(card)
+        self.diag_box.setVisible(False)
+        self.content.addWidget(self.diag_box, 1)
+        self.content.addStretch(1)
     # ------------------------------------------------------------------
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
-        """每秒刷新一次统计与字段表（眼动 60Hz 也没必要每帧刷界面）。"""
+        """每秒刷新：瞳孔直径一个数，外加上面那行状态与来源。"""
         service = getattr(self.window_ref, 'eye_service', None)
         if service is None:
+            self.pupil_tile.set_unit('')
+            self.pupil_tile.set_value('--', note='接收线程没有起来')
             if self.enabled:
                 self._set_state('启动失败', theme.PALETTE['red'])
-                self.hint.setText('接收线程没有起来：检查端口 {} 是否被占用'
-                                  '（Windows 上用 netstat -ano | findstr {}）。'
-                                  .format(self.cfg.eye_udp_port, self.cfg.eye_udp_port))
+                self.hint.setText('接收线程没有起来：检查地址与端口是否可达'
+                                  '（Windows 上用 netstat -ano | findstr {} 看端口）。'
+                                  .format(getattr(self.cfg, 'eye_tcp_port', 7901)))
             return
 
         stats = service.stats()
+        transport = stats.get('transport', 'udp')
+
+        # ---- 只更新那一个数 ----
+        pupil = service.latest_pupil()
+        if pupil.get('avg') is None:
+            self.pupil_tile.set_unit('')
+            self.pupil_tile.set_value('--', note='无有效瞳孔值' if stats.get('received')
+                                      else '等待数据')
+        else:
+            self.pupil_tile.set_unit('mm')
+            left = '--' if pupil['left'] is None else '{:.2f}'.format(pupil['left'])
+            right = '--' if pupil['right'] is None else '{:.2f}'.format(pupil['right'])
+            self.pupil_tile.set_value(
+                '{:.2f}'.format(pupil['avg']),
+                note='左 {} / 右 {} mm　·　{:.1f} 帧/秒'.format(left, right, stats.get('rate', 0.0)))
+
+        # ---- 连接状态 ----
+        connected = stats.get('connected') if transport == 'tcp' else stats.get('bound')
+        if stats.get('received'):
+            self._set_state('收包中', theme.PALETTE['green'], '#E8F5E9', '#9CCC9F')
+        elif connected:
+            self._set_state('已连接，无数据', theme.PALETTE['amber'], '#FDF3E0', '#E0BE8B')
+        else:
+            self._set_state('未连接', theme.PALETTE['red'])
+        self.hint.setText(stats.get('last_error') or '')
+        self.bind_label.setText(
+            '{} {}'.format('TCP' if transport == 'tcp' else 'UDP',
+                           '{}:{}'.format(stats['host'], stats['port'])
+                           if transport == 'tcp' else stats.get('port', '')))
+        if stats.get('peer'):
+            self.peer_label.setText('来源 ' + stats['peer'])
+
+        # ---- 诊断区（默认收起，勾了才算） ----
+        if not self.show_diag.isChecked():
+            return
         self.tiles['received'].set_value(str(stats['received']))
         self.tiles['parsed'].set_value(str(stats['parsed']))
         failed = stats['failed']
@@ -177,28 +236,17 @@ class EyePage(BasePage):
                                         if stats['write_errors'] else '')
         self.tiles['rate'].set_value('{:.1f}'.format(stats['rate']))
 
-        if not stats['bound']:
-            self._set_state('未监听', theme.PALETTE['red'])
-            self.hint.setText(stats['last_error'] or '端口未绑定成功。')
-            return
-        if stats['received'] == 0:
-            self._set_state('监听中，无数据', theme.PALETTE['amber'], '#FDF3E0', '#E0BE8B')
-            self.hint.setText('端口已打开但还没收到包：确认 aSeeStudio 的转发目标地址是'
-                              '本机、端口是 {}。'.format(self.cfg.eye_udp_port))
-            return
-
-        self._set_state('收包中', theme.PALETTE['green'], '#E8F5E9', '#9CCC9F')
-        self.hint.setText(stats['last_error'] if stats['last_error'] else '')
-        self.bind_label.setText('已监听')
-        if stats['peer']:
-            self.peer_label.setText('来源 ' + stats['peer'])
-
+        if transport != 'udp':
+            return                       # TCP 报文的 26 字段与字段表结构不同，不往里塞
         frame = service.latest()
         if frame is None:
             return
         for key, cell in self._value_cells.items():
             cell.setText(self._fmt_value(key, getattr(frame, key)))
         self._aoi_cell.setText('/'.join(frame.aois) if frame.aois else '（空）')
+
+    def _toggle_diag(self, _state: int = 0) -> None:
+        self.diag_box.setVisible(self.show_diag.isChecked())
 
     # ------------------------------------------------------------------
     def _set_state(self, text: str, color: str, bg: str = '#EEF3F8', border: str = '#C3D3E2') -> None:

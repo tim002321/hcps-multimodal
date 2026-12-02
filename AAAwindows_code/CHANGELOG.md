@@ -34,6 +34,31 @@
 
 ---
 
+## 2026-12-02
+
+### 新增：眼动仪 TCP 接入 + 眼动页只显示瞳孔直径
+
+现场眼动仪是 **aSeeStudio 当服务端、主程序主动连 7901**（不是往本机 UDP 转发），
+原实现只有 UDP 路线，等于接不上。这次补 TCP 客户端，并把眼动页收成一个数。
+
+| 改动 | 说明 |
+|---|---|
+| `devices/eye_tcp_receiver.py` | 新增。TCP 客户端：连 `192.168.2.98:7901`，拆「JSON 对象连写、无分隔符」的流（`raw_decode` + 半包拼接），映射 26 字段 → `eye_data` 行；断线 1→2→5→10 秒退避重连；`latest_pupil()` 给界面用 |
+| `core/db_storage.py` | 新增 `record_eye_tcp()`，与 UDP 路线共用 `eye_data` 表和键名（`left_pupil` / `right_pupil` / `gaze_x` / `gaze_y`），额外存 `source='tcp'` 与 acc/gyro/mag |
+| `ui/pages_extra.py` | 眼动页只保留「瞳孔直径」一个数值块（左右平均，单位 mm，小字给左/右与帧率）；原来的收包/解析/字段表收进「显示连接诊断」复选框，默认收起 |
+| `ui/window.py` | 眼动页改为常驻注册（不再依赖登录时的设备勾选），接收由 `eye_enabled` 独立控制 |
+| `run_monitor.py` | 按 `eye_transport` 选 `EyeTcpReceiver`（tcp）或 `EyeReceiver`（udp） |
+| `config.ini` | 新增 `eye_transport=tcp`、`eye_tcp_host`、`eye_tcp_port`；`eye_enabled` 置 true |
+| `tools/eye/test_eye_tcp.py` | 新增 14 项：`-1` 当无效、毫秒→秒、IMU 保留、**故意把一帧劈两半发**验证半包拼接、端到端入库行数 |
+
+**字段口径**（实测）：`timestamp` 毫秒；`-1` 表示该项无效；这台设备只吐瞳孔与 IMU，
+`gaze2d` / 视线方向 / 眼球原点常年全 `-1`。
+
+**验证**：`tools/eye/test_eye_tcp.py` 14/14；`tools/test_eye_protocol.py` 42/42；
+真实窗口接本机假服务端，页面显示 `3.55 mm`、左 3.48 / 右 3.63、32.7 帧/秒、状态「收包中」。
+
+---
+
 ## 2026-11-21
 
 ### 新增：心电贴诊断与检测工具（独立运行，不改主程序）

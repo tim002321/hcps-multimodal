@@ -321,6 +321,18 @@ class DataRecorder:
         self.storage.insert(EYE_TABLE, row, ts)
         return True
 
+    def record_eye_tcp(self, row, ts=None):
+        """写入一帧 TCP 眼动数据（`devices.eye_tcp_receiver.frame_of()` 的产物）。
+
+        与 UDP 路线共用 `eye_data` 表、共用同一套键名（left_pupil / right_pupil /
+        gaze_x / gaze_y），所以回放、分析、导出都不用区分是哪条线路；
+        额外带了 `source='tcp'` 与 acc/gyro/mag 三个 IMU 向量，表结构不用动。
+        """
+        if not row:
+            return False
+        self.storage.insert(EYE_TABLE, dict(row), ts or now_str())
+        return True
+
     # ------------------------------------------------------------------
     # 其他传感器接入点（示例，按需取消注释并实现）：
     #

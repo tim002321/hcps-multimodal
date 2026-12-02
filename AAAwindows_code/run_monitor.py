@@ -105,6 +105,7 @@ from core.writer_thread import SensorWriter
 from devices.bracelet_receiver import start_bracelet
 from devices.ecg_receiver import PacketOutput, start_receiver
 from devices.eye_receiver import EyeReceiver
+from devices.eye_tcp_receiver import EyeTcpReceiver
 from ui.buffers import LiveBuffers, MonitorRecorder
 from ui import theme
 from ui.profile import ProfileDialog
@@ -193,9 +194,9 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     parser.add_argument('--speed', type=float, default=1.0, help='回放倍速')
     parser.add_argument('--no-ble', action='store_true', help='不启动蓝牙，只开界面')
     parser.add_argument('--no-eye', action='store_true',
-                        help='不监听眼动 UDP（即使 config.ini 里 eye_enabled=true）')
+                        help='不接眼动（即使 config.ini 里 eye_enabled=true）')
     parser.add_argument('--eye', action='store_true',
-                        help='临时监听眼动 UDP（不用改 config.ini，等价于 eye_enabled=true）')
+                        help='临时接眼动（不用改 config.ini，等价于 eye_enabled=true）')
     parser.add_argument('--auto-connect', action='store_true',
                         help='启动后自动执行「设备准备」流程（连蓝牙 + 开摄像头）')
     parser.add_argument('--out', help='JSONL 输出路径（默认不写；传 none 表示不写）')
@@ -289,8 +290,8 @@ def main(argv: Optional[list] = None) -> int:
             current.stop()
             service_holder['service'] = None
 
-    # 眼动（aSeeStudio UDP）与蓝牙无关：它监听本机端口，按 config 的 eye_enabled 启动
-    eye_holder: Dict[str, Optional[EyeReceiver]] = {'service': None}
+    # 眼动（aSeeStudio）与蓝牙无关：按 config 的 eye_transport 选 TCP 客户端或 UDP 监听
+    eye_holder: Dict[str, Optional[Any]] = {'service': None}
 
     def start_eye() -> None:
         if args.no_eye:
@@ -300,9 +301,14 @@ def main(argv: Optional[list] = None) -> int:
         current = eye_holder['service']
         if current is not None and current.is_alive():
             return
-        service = EyeReceiver(recorder=recorder, port=cfg.eye_udp_port,
-                              bind_host=cfg.eye_bind, status=status,
-                              debug=cfg.eye_debug, idle_warn_sec=cfg.eye_idle_warn)
+        if getattr(cfg, 'eye_transport', 'udp') == 'tcp':
+            service = EyeTcpReceiver(recorder=recorder, host=cfg.eye_tcp_host,
+                                     port=cfg.eye_tcp_port, status=status,
+                                     debug=cfg.eye_debug, idle_warn_sec=cfg.eye_idle_warn)
+        else:
+            service = EyeReceiver(recorder=recorder, port=cfg.eye_udp_port,
+                                  bind_host=cfg.eye_bind, status=status,
+                                  debug=cfg.eye_debug, idle_warn_sec=cfg.eye_idle_warn)
         eye_holder['service'] = service
         service.start()
 
