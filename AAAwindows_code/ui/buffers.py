@@ -19,6 +19,8 @@ from typing import Any, Deque, Dict, List, Optional
 import numpy as np
 
 from core.db_storage import DataRecorder
+from devices.serial_forward import (TYPE_BRACELET, TYPE_ECG, channels_of_bracelet,
+                                    channels_of_ecg)
 
 # 采样率默认值：由实测数据推出来（心电 80 点/包 × 3.125 包/秒 = 250Hz；
 # 呼吸 8 点/包 × 3.125 = 25Hz；心电贴三轴 16 点/包 × 3.125 = 50Hz）
@@ -213,21 +215,35 @@ class MonitorRecorder(DataRecorder):
     只覆盖两个分流方法（心电贴 / 手环），接收模块完全不用改。
     """
 
-    def __init__(self, storage, buffers: LiveBuffers):
+    def __init__(self, storage, buffers: LiveBuffers, forwarder=None):
         super().__init__(storage)
         self.buffers = buffers
+        # 422 串口转发（devices.serial_forward.SerialForwarder），没启用时为 None。
+        # 旁路投递：只入队，不在这里写串口，采集线程不受影响。
+        self.forwarder = forwarder
 
     def record(self, decoded, ts=None):               # noqa: D102 - 与父类一致
         try:
             super().record(decoded, ts)
         finally:
             self.buffers.publish_ecg(decoded, ts)
+            self._forward(TYPE_ECG, channels_of_ecg(decoded))
 
     def record_bracelet(self, decoded, ts=None):      # noqa: D102
         try:
             super().record_bracelet(decoded, ts)
         finally:
             self.buffers.publish_bracelet(decoded, ts)
+            self._forward(TYPE_BRACELET, channels_of_bracelet(decoded))
+
+    def _forward(self, kind: int, channels) -> None:
+        """422 转发旁路：没启用就什么都不做，失败也不影响采集。"""
+        if self.forwarder is None or not channels:
+            return
+        try:
+            self.forwarder.offer(kind, channels)
+        except Exception:                             # noqa: BLE001
+            pass
 
 
 def ecg_signal_quality(ecg: np.ndarray, sample_rate: float = ECG_RATE):

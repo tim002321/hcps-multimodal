@@ -374,6 +374,48 @@ def extract_eda(gsr: Sequence[float], fs: float,
 
 
 # ---------------------------------------------------------------------------
+# 输出参数（特征）档位
+# ---------------------------------------------------------------------------
+# 协议 1.2a-4 要求「输出参数（时域/频域特征组合）可配置」。这里不做逐项勾选
+# （几十个字段勾起来太碎），做成三档：基础 / 标准 / 完整。
+# 口径：档位只影响**输出哪些键**，不影响计算；所以同一段数据换档位，数值不会变。
+FEATURE_PRESETS: Dict[str, Dict[str, Tuple[str, ...]]] = {
+    'basic': {
+        '心电': ('心跳数', 'bpm', 'sdnn', 'rmssd'),
+        '手环PPG': ('脉率', '脉间期均值'),
+        '皮电GSR': ('皮电均值', '基线(SCL)'),
+    },
+    'standard': {
+        '心电': ('心跳数', 'bpm', 'sdnn', 'rmssd', 'pnn50', 'sd1', 'sd2',
+                 'lf', 'hf', 'lf/hf'),
+        '手环PPG': ('脉搏波个数', '脉率', '脉间期均值', '脉间期标准差', '脉搏幅度'),
+        '皮电GSR': ('皮电均值', '基线(SCL)', '动态范围', '标准差',
+                    '反应次数(SCR)', '反应频率(次/分)'),
+    },
+    # full = 全给（当前实现算出来的都留着）
+    'full': {},
+}
+
+PRESET_LABELS: Tuple[Tuple[str, str], ...] = (
+    ('basic', '基础（时域为主）'),
+    ('standard', '标准（时域 + 频域）'),
+    ('full', '完整（全部指标）'),
+)
+
+
+def filter_features(block: Dict[str, Any], preset: str, section: str) -> Dict[str, Any]:
+    """按档位裁掉不输出的特征键；状态/说明/采样率等元信息一律保留。"""
+    if preset == 'full' or not block:
+        return block
+    allowed = FEATURE_PRESETS.get(preset, {}).get(section)
+    if not allowed:
+        return block
+    features = block.get('特征') or {}
+    kept = {key: features[key] for key in allowed if key in features}
+    return dict(block, 特征=kept)
+
+
+# ---------------------------------------------------------------------------
 # 统一的 block 结构
 # ---------------------------------------------------------------------------
 
@@ -394,7 +436,8 @@ def _block(ok: bool, note: str, features: Optional[Dict[str, Any]] = None,
 
 
 def analyze_packets(packets, start: Optional[float] = None,
-                    end: Optional[float] = None) -> Dict[str, Any]:
+                    end: Optional[float] = None,
+                    preset: str = 'standard') -> Dict[str, Any]:
     """对一段会话数据做特征提取。
 
     参数 `packets` 是 `ui.replay.load_packets()` 的返回值；`start/end` 为 epoch 秒，
@@ -460,4 +503,11 @@ def analyze_packets(packets, start: Optional[float] = None,
 
     result['眼动'] = _block(False, '眼动仪未接入（预留）')
     result['表情'] = _block(False, '表情模型未接入（预留 YOLO）')
+
+    if preset != 'full':
+        for section in ('心电', '手环PPG', '皮电GSR'):
+            result[section] = filter_features(result[section], preset, section)
+        result['档位'] = preset
+    else:
+        result['档位'] = 'full'
     return result

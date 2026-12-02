@@ -30,6 +30,8 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from devices.serial_forward import TYPE_EYE, channels_of_eye
+
 TIME_FORMAT = '%Y-%m-%d %H:%M:%S.%f'
 
 # 新版 JSON 报文的数值字段（顺序与 CSV 列一致，便于和 receive_tcp_5001 对照）
@@ -141,13 +143,15 @@ class EyeTcpReceiver(threading.Thread):
 
     def __init__(self, recorder=None, host: str = '192.168.2.98', port: int = 7901,
                  status=None, debug: bool = False, idle_warn_sec: float = 10.0,
-                 connect_timeout: float = 5.0, writer=None):
+                 connect_timeout: float = 5.0, writer=None, forwarder=None):
         super().__init__(name='eye-tcp-receiver', daemon=True)
         self.recorder = recorder
         # 写库线程（core.writer_thread.SensorWriter）。给了就 submit 进队列，
         # 不再由本线程直接碰 SQLite —— 118 Hz 直写会和心电/手环抢同一个连接，
         # 换会话时还可能撞上 close()。没给则退回直写（离线工具/测试用）。
         self.writer = writer
+        # 422 转发（可选）：每帧把瞳孔旁路一帧过去，不影响入库
+        self.forwarder = forwarder
         self.host = host
         self.port = int(port)
         self.status = status
@@ -172,6 +176,9 @@ class EyeTcpReceiver(threading.Thread):
         self._last_pupil: Dict[str, Optional[float]] = {'left': None, 'right': None, 'avg': None}
         self._rate_window: List[float] = []
         self._status_at = 0.0
+        # 设备时间与本机的差值（秒，指数平滑）。协议 1.2a-6 要的"授时可核查"：
+        # 用设备时间入库时，这个差值就是当时的时钟偏差证据。
+        self.clock_offset: Optional[float] = None
         self._started_at = time.time()
 
     # ------------------------------------------------------------------
@@ -192,6 +199,7 @@ class EyeTcpReceiver(threading.Thread):
                 'written': self.written,
                 'write_errors': self.write_errors,
                 'rate': self._rate(),
+                'clock_offset': self.clock_offset,
                 'last_error': self.last_error,
                 'last_at': self.last_at,
             }
@@ -309,6 +317,21 @@ class EyeTcpReceiver(threading.Thread):
             self._rate_window.append(self.last_at)
             if len(self._rate_window) > 400:
                 del self._rate_window[:200]
+
+        ts_unix = row.get('ts_unix')
+        if isinstance(ts_unix, (int, float)):
+            delta = float(ts_unix) - time.time()
+            with self._lock:
+                self.clock_offset = (delta if self.clock_offset is None
+                                     else self.clock_offset * 0.9 + delta * 0.1)
+
+        if self.forwarder is not None:
+            try:
+                channels = channels_of_eye(row)
+                if channels:
+                    self.forwarder.offer(TYPE_EYE, channels)
+            except Exception:                        # noqa: BLE001 - 转发失败不影响收流
+                pass
 
         if self.recorder is not None:
             ts = now_str()

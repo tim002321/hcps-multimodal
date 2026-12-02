@@ -5,6 +5,8 @@ pyqtgraph>=0.13
 numpy>=1.24,<2
 # 摄像头采集与打哈欠检测的图像处理都用它（代码里是懒加载，但实际必需）
 opencv-python>=4.8
+# 会话导出成 Excel（core/export_session.py，缺了只导 CSV）
+openpyxl>=3.1
 
 # ---------------------------------------------------------------------------
 # 摄像头实时打哈欠检测（vision/）—— 可选，不装就不影响采集与界面
@@ -38,6 +40,7 @@ opencv-python>=4.8
 #   肌电（EMG）：devices/emg_receiver.py 走 LSL 推流
 #     pip install pylsl
 #   旧版串口透传手环：python devices/legacy_bracelet.py --serial COM3
+#   422 串口转发（协议 1.2a-8）：devices/serial_forward.py，缺了只报错不转发
 #     pip install pyserial
 #
 # 纯 CPU 降级推理：只有 [vision] backend 设成 onnx、或 cv2.dnn 加载失败时才回退到

@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateTimeEdit, QFileDialog, Q
                              QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPushButton,
                              QSpinBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from analysis.features import analyze_packets
+from analysis.features import PRESET_LABELS, analyze_packets
 from core.config import DATA_DIR, Config
 from devices.eye_protocol import (AOI_KEY, AOI_LABEL, FIELD_LABELS, FIELDS)
 from ui import theme
@@ -266,7 +266,14 @@ class EyePage(BasePage):
             self._set_state('已连接，无数据', theme.PALETTE['amber'], '#FDF3E0', '#E0BE8B')
         else:
             self._set_state('未连接', theme.PALETTE['red'])
-        self.hint.setText(stats.get('last_error') or '')
+        offset = stats.get('clock_offset')
+        warn = float(getattr(self.cfg, 'clock_warn_sec', 1.0) or 1.0)
+        lines = []
+        if stats.get('last_error'):
+            lines.append(stats['last_error'])
+        if isinstance(offset, (int, float)) and abs(offset) >= warn:
+            lines.append('眼动设备时钟与本机差 {:+.2f} 秒（超过 {:.1f} 秒阈值）'.format(offset, warn))
+        self.hint.setText('；'.join(lines))
         # 目标地址已经在左边那行 addr_label 里了，这里只补连接状态，别重复一遍 ip
         self.bind_label.setText('已连接' if connected else '')
         if stats.get('peer'):
@@ -480,6 +487,21 @@ class AnalysisPage(BasePage):
         model_row.addWidget(self.model_combo)
         model_row.addStretch(1)
         self.content.addLayout(model_row)
+
+        # 输出参数档位：协议 1.2a-4 要的「时域/频域特征组合可配置」。
+        # 只影响输出哪些键，不影响计算口径；换档会重算一次表格。
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        preset_row.addWidget(label('输出参数', 'Dim'))
+        self.preset_combo = QComboBox()
+        for key, text in PRESET_LABELS:
+            self.preset_combo.addItem(text, key)
+        self.preset_combo.setCurrentIndex(
+            max(0, self.preset_combo.findData('standard')))
+        self.preset_combo.setToolTip('基础=时域少量；标准=时域+频域；完整=全部指标')
+        preset_row.addWidget(self.preset_combo)
+        preset_row.addStretch(1)
+        self.content.addLayout(preset_row)
         self.model_hint = mono('')
         self.model_hint.setWordWrap(True)
         self.content.addWidget(self.model_hint)
@@ -573,6 +595,7 @@ class AnalysisPage(BasePage):
         # 信号必须放在最后接：下拉框在 addItem/setCurrentIndex 期间就会发
         # currentIndexChanged，而槽函数要读 model_hint / extract_button。
         self.model_combo.currentIndexChanged.connect(self._sync_model)
+        self.preset_combo.currentIndexChanged.connect(self._reanalyse)
         self._sync_model()
 
     # ------------------------------------------------------------------
@@ -699,6 +722,11 @@ class AnalysisPage(BasePage):
             max(0.0, bridge['end'] - bridge['start'])))
         self.run_analysis()
 
+    def _reanalyse(self, _index: int = 0) -> None:
+        """换输出档位后立刻按新档位重算一遍（没结果就不动，免得报错）。"""
+        if self.last_result is not None and self.packets:
+            self.run_analysis()
+
     def _selected_range(self) -> Tuple[Optional[float], Optional[float]]:
         if not self.use_range.isChecked() or not self.packets:
             return None, None
@@ -721,7 +749,8 @@ class AnalysisPage(BasePage):
                 return
         start, end = self._selected_range()
 
-        result = analyze_packets(self.packets, start, end)
+        preset = self.preset_combo.currentData() or 'standard'
+        result = analyze_packets(self.packets, start, end, preset=preset)
         self.last_result = result
         rows = self._physio_rows(result)
         self._fill_rows(rows)

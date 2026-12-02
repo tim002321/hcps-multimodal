@@ -117,6 +117,48 @@ configparser 写一遍会把注释全丢掉。所以写回是「按行替换目�
 **验证**：新增 `tools/test_eye_page.py` 9 项——三框存在、双眼有效各显示各的、
 单眼有效时另一只 `--` 且平均取有效眼、双眼无效三框全 `--`；真实窗口截图核对。
 
+### 协议 1.2a：输出参数档位 / 时钟核查 / 会话导出 / 422 转发
+
+按技术协议补四块（4、6、7、8 条），全部离线可测。
+
+**1）输出参数档位（1.2a-4）**
+
+| 档 | 心电 | PPG | GSR |
+|---|---|---|---|
+| 基础（时域为主） | 心跳数、bpm、SDNN、RMSSD | 脉率、脉间期均值 | 皮电均值、SCL |
+| 标准（时域 + 频域） | +pNN50、SD1、SD2、LF、HF、LF/HF | +波数、间期标准差、幅度 | +动态范围、标准差、SCR 次数与频率 |
+| 完整 | 当前算出来的全部保留 | 同左 | 同左 |
+
+口径：档位只裁**输出哪些键**，不改计算；换档位重算一次表格。实现在
+`analysis/features.py`（`FEATURE_PRESETS` / `filter_features`），分析页加「输出参数」下拉。
+
+**2）本机时钟核查（1.2a-6）**
+
+新增 `core/clock_sync.py`：`w32tm /query /status` 取 源 / 相位偏移 / 上次同步时间，
+启动时写一条 `time_sync` 记录进会话库，设备准备页显示一行（超 `[time] offset_warn_sec` 标红）。
+取不到就明说（服务未启动会给 0x80070426 的可操作提示），**不编 0**。
+眼动 TCP 每帧同时算设备时间与本机的差（指数平滑），超过阈值在眼动页提示。
+
+**3）会话导出（1.2a-7/10/11）**
+
+新增 `core/export_session.py`：每张表导一个 CSV（时间 + 字段并集，数组保留 JSON），
+再出一个 `session.xlsx`（每表一个 sheet，超 10 万行截断并写进 meta），附 `meta.json`
+（来源库、导出行数、起止时间、行速率、列名、时间基准）。入口在「回放与选段」的「导出…」。
+
+**4）422 串口转发（1.2a-8）**
+
+新增 `devices/serial_forward.py`：自定义帧格式 v1（帧头 `A5 5A` / 版本 / 类型 / 序号 uint16 /
+epoch 毫秒低 32 位 / 载荷长度 / 通道化 float32 载荷 / CRC16-CCITT），
+限速 `[forward] hz`、队列满即丢并计数。挂在 `MonitorRecorder` 与眼动接收器旁路，
+不阻塞采集。默认 `enabled=false`，帧格式等甲方 ICD 后只改 `encode_frame()` 一处。
+
+**验证**：新增四个测试全绿——`test_feature_presets` 13/13、`test_clock_sync` 15/15、
+`test_export_session` 21/21（含 CSV/Excel/meta 三样核对）、`test_forward_frame` 18/18
+（编解码可逆、CRC 篡改返回 None、空载荷不发、通道映射、队列满丢弃计数）；
+其余回归 `test_replay_eye` 11/11、`test_eye_page` 9/9、`test_eye_tcp` 17/17、
+`test_eye_protocol` 42/42、`test_network_settings` 20/20、`test_empty_db` 27/27、
+`test_switch_session` 15/15。
+
 ---
 
 ## 2026-11-21

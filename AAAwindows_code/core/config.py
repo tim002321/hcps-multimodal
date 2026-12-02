@@ -114,6 +114,16 @@ class Config:
     eye_debug: bool = False             # 打印每帧解析结果（联调用）
     eye_use_device_time: bool = False   # 写库时间轴：False=本机时间，True=设备时间
 
+    # ---- 422 串口转发（协议 1.2a-8）----
+    forward_enabled: bool = False
+    forward_port: str = 'COM3'
+    forward_baud: int = 115200
+    forward_hz: float = 50.0
+
+    # ---- 时钟 ----
+    # 本机时钟相位偏差超过这个值，界面上标红（秒）
+    clock_warn_sec: float = 1.0
+
     # ---- 存储 ----
     commit_interval: float = 0.5
     commit_rows: int = 500
@@ -193,6 +203,13 @@ class Config:
             eye_idle_warn=cp.getfloat('devices', 'eye_idle_warn', fallback=10.0),
             eye_debug=cp.getboolean('devices', 'eye_debug', fallback=False),
             eye_use_device_time=cp.getboolean('devices', 'eye_use_device_time', fallback=False),
+
+            forward_enabled=cp.getboolean('forward', 'enabled', fallback=False),
+            forward_port=get('forward', 'port') or 'COM3',
+            forward_baud=cp.getint('forward', 'baud', fallback=115200),
+            forward_hz=cp.getfloat('forward', 'hz', fallback=50.0),
+
+            clock_warn_sec=cp.getfloat('time', 'offset_warn_sec', fallback=1.0),
 
             commit_interval=cp.getfloat('storage', 'commit_interval', fallback=0.5),
             commit_rows=cp.getint('storage', 'commit_rows', fallback=500),

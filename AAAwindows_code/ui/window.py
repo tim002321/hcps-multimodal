@@ -111,6 +111,16 @@ class PrepPage(BasePage):
         banner_row.addWidget(self.overall_pill, 0)
         self.content.addLayout(banner_row)
 
+        # 本机时钟一行：协议 1.2a-6 要的可核查口径，偏差超阈值标红
+        self.clock_label = label('', 'CardHint')
+        self.clock_label.setWordWrap(True)
+        self.content.addWidget(self.clock_label)
+        self._refresh_clock()
+
+        self.forward_label = label('', 'CardHint')
+        self.content.addWidget(self.forward_label)
+        self._refresh_forward()
+
         self.device_items = list(self.DEVICES)
 
         cards = QHBoxLayout()
@@ -159,6 +169,39 @@ class PrepPage(BasePage):
         self.content.addStretch(1)
 
     # ------------------------------------------------------------- 操作
+    def _refresh_clock(self) -> None:
+        from core import clock_sync
+
+        info = getattr(self.window_ref, 'clock_info', None)
+        warn = float(getattr(self.window_ref.cfg, 'clock_warn_sec', 1.0) or 1.0)
+        text, level = clock_sync.describe(info, warn)
+        color = {'ok': theme.PALETTE['text_dim'], 'bad': theme.PALETTE['red'],
+                 'unknown': theme.PALETTE['text_faint']}.get(level, theme.PALETTE['text_dim'])
+        self.clock_label.setText(text)
+        self.clock_label.setStyleSheet('color: {};'.format(color))
+        self.clock_label.setToolTip(
+            '偏差取自系统时间服务（w32tm /query /status 的「相位偏移」）。\n'
+            '超过 config.ini [time] offset_warn_sec 就标红。')
+
+    def _refresh_forward(self) -> None:
+        forwarder = getattr(self.window_ref, 'forwarder', None)
+        if forwarder is None:
+            self.forward_label.setText('422 转发：未启用（config.ini [forward] enabled=false）')
+            self.forward_label.setStyleSheet(
+                'color: {};'.format(theme.PALETTE['text_faint']))
+            return
+        stats = forwarder.stats()
+        level = theme.PALETTE['text_dim'] if stats['connected'] else theme.PALETTE['amber']
+        self.forward_label.setText(
+            '422 转发：{} @ {} 已发 {} 帧 / 丢 {} / 错 {}（限速 {:g} 帧/秒）'.format(
+                stats['port'], stats['baud'], stats['sent'], stats['dropped'],
+                stats['errors'], stats['hz']))
+        self.forward_label.setStyleSheet('color: {};'.format(level))
+
+    def on_tick(self, snapshot: Dict[str, Any]) -> None:
+        if hasattr(self, 'forward_label'):
+            self._refresh_forward()
+
     def _connect(self) -> None:
         try:
             self.window_ref.connect_devices()
@@ -528,6 +571,9 @@ class StatusPage(BasePage):
         self.replay_combo = QComboBox()
         refresh = QPushButton('刷新')
         refresh.clicked.connect(self._reload_sessions)
+        self.export_button = QPushButton('导出…')
+        self.export_button.setToolTip('把这次会话按模态导出成 CSV 与 Excel，并附一份 meta.json')
+        self.export_button.clicked.connect(self._export_session)
         self.delete_button = QPushButton('删除')
         self.delete_button.setObjectName('Danger')
         self.delete_button.clicked.connect(self._delete_session)
@@ -541,6 +587,7 @@ class StatusPage(BasePage):
         row = QHBoxLayout()
         row.addWidget(self.replay_combo, 1)
         row.addWidget(refresh)
+        row.addWidget(self.export_button)
         row.addWidget(self.delete_button)
         replay_card.add_layout(row)
         # 回放内容：把选中的会话库里实际有数据的表列出来，逐项勾选。
@@ -890,6 +937,28 @@ class StatusPage(BasePage):
     def _goto_analysis(self) -> None:
         """回放页里的「进入分析」按钮。"""
         self.confirm_selection()
+
+    def _export_session(self) -> None:
+        """把选中的会话导出：每模态 CSV + 一个 Excel + meta.json。"""
+        from PyQt5.QtWidgets import QFileDialog
+
+        from core.export_session import export_session, summary_line
+
+        path = self.replay_combo.currentData()
+        if not path or not os.path.exists(path):
+            self.replay_info.setText('没有可导出的会话')
+            return
+        out_dir = QFileDialog.getExistingDirectory(self, '选择导出目录', DATA_DIR)
+        if not out_dir:
+            return
+        try:
+            report = export_session(path, out_dir)
+        except Exception as exc:                          # noqa: BLE001
+            QMessageBox.warning(self, '导出失败', str(exc))
+            return
+        text = summary_line(report)
+        self.replay_info.setText(text)
+        QMessageBox.information(self, '导出完成', text)
 
     def _delete_session(self) -> None:
         """删除选中的会话：库文件 + 同目录的 frames/ 照片 + video/ 视频。
@@ -1682,7 +1751,7 @@ class MonitorWindow(QMainWindow):
     def __init__(self, buffers: LiveBuffers, session_info: Optional[Dict[str, Any]] = None,
                  writer=None, status: Optional[DeviceStatus] = None,
                  ble_start=None, ble_stop=None, eye_service=None, config=None,
-                 eye_restart=None):
+                 eye_restart=None, clock_info=None, forwarder=None):
         super().__init__()
         self.buffers = buffers
         self.session_info = session_info or {}
@@ -1699,6 +1768,10 @@ class MonitorWindow(QMainWindow):
         self.eye_service = eye_service
         # 改眼动仪地址后要重连：这个回调由 run_monitor 提供（停旧线程 + 按新地址起新线程）
         self.eye_restart = eye_restart
+        # 启动时查到的一次时钟状态（core.clock_sync.probe 的返回值），没查就是 None
+        self.clock_info = clock_info
+        # 422 串口转发线程（devices.serial_forward.SerialForwarder），没启用时为 None
+        self.forwarder = forwarder
         # 打哈欠检测：配置 + 后台线程 + 状态快照（线程写、界面读）
         self.cfg = config
         self.yawn_state: Optional[YawnState] = None

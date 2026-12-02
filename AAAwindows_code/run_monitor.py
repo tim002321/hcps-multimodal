@@ -101,12 +101,14 @@ from PyQt5.QtCore import QTimer
 
 from core.config import Config
 from core.db_storage import DataRecorder, SensorDB
+from core import clock_sync
 from core.device_status import DeviceStatus
 from core.writer_thread import SensorWriter
 from devices.bracelet_receiver import start_bracelet
 from devices.ecg_receiver import PacketOutput, start_receiver
 from devices.eye_receiver import EyeReceiver
 from devices.eye_tcp_receiver import EyeTcpReceiver
+from devices.serial_forward import SerialForwarder
 from ui.buffers import LiveBuffers, MonitorRecorder
 from ui import theme
 from ui.profile import ProfileDialog
@@ -262,9 +264,24 @@ def main(argv: Optional[list] = None) -> int:
 
     storage = SensorDB(commit_interval=cfg.commit_interval, commit_rows=cfg.commit_rows,
                        session_subdir=session_subdir)
-    recorder = MonitorRecorder(storage, buffers)
+    # 422 串口转发（协议 1.2a-8）：配置里 enabled=true 才起，起不来只打日志
+    forwarder: Optional[SerialForwarder] = None
+    if cfg.forward_enabled:
+        forwarder = SerialForwarder(cfg.forward_port, baud=cfg.forward_baud,
+                                    hz=cfg.forward_hz, status=status)
+        forwarder.start()
+        print('[转发] 已启动 {} @ {}，限速 {:g} 帧/秒'.format(
+            cfg.forward_port, cfg.forward_baud, cfg.forward_hz), flush=True)
+
+    recorder = MonitorRecorder(storage, buffers, forwarder=forwarder)
     writer = SensorWriter(recorder, flush_interval=cfg.flush_interval)
     writer.start()
+
+    # 时钟状态：查一次写进会话库（time_sync 表），界面也显示这一行。
+    # 取不到就记 available=False，不编 0 —— 事后要能看出"当时到底是什么时钟状态"。
+    clock_info = clock_sync.probe()
+    clock_sync.record(storage, clock_info)
+    print('[时钟] {}'.format(clock_sync.describe(clock_info, cfg.clock_warn_sec)[0]), flush=True)
 
     if profile is not None:
         print('[会话] {} / {} · {}'.format(profile.name, profile.task,
@@ -305,7 +322,8 @@ def main(argv: Optional[list] = None) -> int:
         if getattr(cfg, 'eye_transport', 'udp') == 'tcp':
             service = EyeTcpReceiver(recorder=recorder, host=cfg.eye_tcp_host,
                                      port=cfg.eye_tcp_port, status=status, writer=writer,
-                                     debug=cfg.eye_debug, idle_warn_sec=cfg.eye_idle_warn)
+                                     forwarder=forwarder, debug=cfg.eye_debug,
+                                     idle_warn_sec=cfg.eye_idle_warn)
         else:
             service = EyeReceiver(recorder=recorder, port=cfg.eye_udp_port,
                                   bind_host=cfg.eye_bind, status=status, writer=writer,
@@ -359,6 +377,8 @@ def main(argv: Optional[list] = None) -> int:
         ble_stop=None if args.no_ble else stop_ble,
         eye_service=eye_holder['service'],
         eye_restart=restart_eye,
+        clock_info=clock_info,
+        forwarder=forwarder,
         config=cfg,
     )
     window.show()

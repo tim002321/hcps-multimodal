@@ -36,6 +36,7 @@ DEVICE_TEXT = {
     'camera': 'USB 摄像头',
     'emg': '表面肌电',
     'eye': '眼动仪',
+    'forward': '422 转发',
 }
 
 
