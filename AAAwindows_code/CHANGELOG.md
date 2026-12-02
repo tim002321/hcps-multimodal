@@ -57,24 +57,24 @@
 **验证**：`tools/eye/test_eye_tcp.py` 14/14；`tools/test_eye_protocol.py` 42/42；
 真实窗口接本机假服务端，页面显示 `3.55 mm`、左 3.48 / 右 3.63、32.7 帧/秒、状态「收包中」。
 
-### 新增：网络设置（眼动仪地址 + 服务器地址）
+### 新增：网络设置（眼动仪地址 + 服务器地址，就在眼动页改）
 
 两处地址以前只能改 `config.ini`（服务器地址还只在登录页临时生效、不落盘），
-现场换网段要退程序。现在界面里就能改，改完立即生效并写回配置文件。
+现场换网段要退程序。现在在「眼动仪」页的地址表单里改，点「应用」立即生效并写回配置。
 
 | 改动 | 说明 |
 |---|---|
-| `ui/network.py` | 新增。`NetworkDialog` 四个输入项（眼动仪地址/端口、服务器地址/端口）+ `update_ini_values()` 按行改 ini + `with_network()` 生成新 Config |
-| `ui/window.py` | 新增 `open_network_settings()`：保存后更新 `session_info['server']` 刷状态栏、调 `eye_restart` 让眼动仪按新地址重连；设备准备页横幅加「网络设置」按钮 |
-| `ui/pages_extra.py` | 眼动页顶部加「改地址」按钮，就地打开同一个对话框 |
-| `run_monitor.py` | 新增 `restart_eye(host, port)`：停旧线程 → `replace(cfg, ...)` → 起新线程，返回新服务对象给窗口 |
-| `tools/test_network_settings.py` | 新增 20 项：改值生效、**注释行数不变**、其余键不动、重复修改不产生重复键、缺键补在该段末尾、`with_network` 与重新读盘一致 |
+| `ui/pages_extra.py` | 眼动页瞳孔下方加「地址」卡片：眼动仪 地址/端口、服务器 地址/端口 + 「应用」；校验空值/空格，保存后提示「已保存，眼动仪正在重连…」 |
+| `ui/window.py` | 新增 `apply_network(values)`：写盘 → 换新 Config（frozen dataclass）→ 刷状态栏「总线」→ 调 `eye_restart` 重连；不再放对话框与设备准备页入口 |
+| `ui/network.py` | 纯工具：`update_ini_values()` 按行改 ini、`save_network()`、`with_network()` |
+| `run_monitor.py` | `restart_eye(host, port)`：停旧线程 → `replace(cfg, ...)` → 按新地址起新线程 |
+| `tools/test_network_settings.py` | 20 项：改值生效、注释行数不变、其余键不动、重复修改不产生重复键、缺键补在该段末尾、`with_network` 与重新读盘一致 |
 
 **为什么不用 configparser 回写**：`config.ini` 每条都带中文注释（阈值、退避间隔为什么这么设），
 configparser 写一遍会把注释全丢掉。所以写回是「按行替换目标键」，注释与顺序原样保留。
 
-**验证**：`tools/test_network_settings.py` 20/20；其余回归 `test_eye_protocol` 42/42、
-`test_eye_tcp` 14/14、`test_empty_db` 27/27、`test_switch_session` 15/15；对话框真实窗口截图核对过。
+**验证**：`tools/test_network_settings.py` 20/20；页面级联调（临时配置文件）确认
+`cfg`/状态栏/ini 三处同步、真实 config 未被改动、注释 72 行不变；对话框与页面布局截图核对过。
 
 ---
 

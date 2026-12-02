@@ -1,10 +1,8 @@
 # -*- coding: utf-8 -*-
-"""网络设置：眼动仪地址与总线上传（服务器）地址，改完写回 config.ini。
+"""网络地址的持久化：眼动仪地址与总线上传（服务器）地址，写回 config.ini。
 
-为什么单独一个对话框、而不是塞进登录页：
-    * 登录页填的地址只在本次会话生效（`ui/profile.py` 明确不回写），
-      现场换网段后每次启动都要重填；
-    * 眼动仪的地址以前只能改 config.ini，采集时发现连错机器要退程序。
+改地址的入口在「眼动仪」页的地址表单（`ui/pages_extra.EyePage`），本模块只做两件事：
+把值写进配置文件、把值同步到内存里的 `Config`。没有窗口代码，便于单独测试。
 
 写回方式说明：**不用 configparser 回写整份文件**。config.ini 里每一条都有中文注释，
 configparser 写一遍会把注释全丢掉，以后再没人看得懂那些阈值为什么这么设。
@@ -16,16 +14,11 @@ import os
 import re
 from typing import Dict, List, Optional, Tuple
 
-from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import (QDialog, QDialogButtonBox, QFormLayout, QLabel, QLineEdit,
-                             QSpinBox, QVBoxLayout)
-
 from core.config import CONFIG_PATH, Config
-from ui import theme
 
 
 def update_ini_values(path: str, updates: Dict[Tuple[str, str], str]) -> List[str]:
-    """按行更新 ini，保留注释与顺序，返回没能写入的键（空列表表示全成功）。
+    """按行更新 ini，保留注释与顺序，返回没能写入的错误信息（空列表表示全成功）。
 
     `updates` 形如 {('devices', 'eye_tcp_host'): '192.168.2.99'}。
     """
@@ -61,102 +54,30 @@ def update_ini_values(path: str, updates: Dict[Tuple[str, str], str]) -> List[st
         out.append(line)
 
     # 还有没写进去的键：在该段最后一行后面补，段不存在就新建到文末
-    missing = list(pending.keys())
-    for section_name, key in missing:
+    for section_name, key in list(pending.keys()):
         value = pending.pop((section_name, key))
         new_line = '{}={}\n'.format(key, value)
         if section_name in insert_at:
-            out.insert(insert_at[section_name] + 1, new_line)
-            for name in insert_at:
-                if insert_at[name] > insert_at[section_name]:
-                    insert_at[name] += 1
-            insert_at[section_name] += 1
+            position = insert_at[section_name] + 1
+            out.insert(position, new_line)
+            for name, index in list(insert_at.items()):
+                if index >= position:            # 后面各段整体下移一行
+                    insert_at[name] = index + 1
+            insert_at[section_name] = position
         else:
             if out and not out[-1].endswith('\n'):
                 out[-1] += '\n'
             out.append('\n[{}]\n'.format(section_name))
             out.append(new_line)
+            insert_at[section_name] = len(out) - 1
 
     with open(path, 'w', encoding='utf-8', newline='\n') as handle:
         handle.writelines(out)
     return []
 
 
-class NetworkDialog(QDialog):
-    """眼动仪 + 服务器两处地址。默认填当前配置，点「保存并应用」即生效。"""
-
-    def __init__(self, cfg: Config, parent=None):
-        super().__init__(parent)
-        self.cfg = cfg
-        self.setWindowTitle('网络设置')
-        self.setMinimumWidth(460)
-        self.setStyleSheet(theme.QSS)
-
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(18, 16, 18, 14)
-        layout.setSpacing(10)
-
-        tip = QLabel('改完立即生效：眼动仪会断开重连，服务器地址用于总线上传。')
-        tip.setWordWrap(True)
-        tip.setStyleSheet('color: {};'.format(theme.PALETTE['text_dim']))
-        layout.addWidget(tip)
-
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        form.setHorizontalSpacing(10)
-        form.setVerticalSpacing(8)
-
-        self.eye_host = QLineEdit(getattr(cfg, 'eye_tcp_host', '192.168.2.98'))
-        self.eye_host.setPlaceholderText('例：192.168.2.98')
-        self.eye_port = QSpinBox()
-        self.eye_port.setRange(1, 65535)
-        self.eye_port.setValue(int(getattr(cfg, 'eye_tcp_port', 7901)))
-
-        self.server_host = QLineEdit(getattr(cfg, 'server_host', '127.0.0.1'))
-        self.server_host.setPlaceholderText('例：192.168.2.10')
-        self.server_port = QSpinBox()
-        self.server_port.setRange(1, 65535)
-        self.server_port.setValue(int(getattr(cfg, 'server_port', 9000)))
-
-        form.addRow('眼动仪地址', self.eye_host)
-        form.addRow('眼动仪端口', self.eye_port)
-        form.addRow('服务器地址', self.server_host)
-        form.addRow('服务器端口', self.server_port)
-        layout.addLayout(form)
-
-        self.error = QLabel('')
-        self.error.setStyleSheet('color: {};'.format(theme.PALETTE['red']))
-        layout.addWidget(self.error)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Save).setText('保存并应用')
-        buttons.button(QDialogButtonBox.Cancel).setText('取消')
-        buttons.accepted.connect(self._accept_if_valid)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-
-    def _accept_if_valid(self) -> None:
-        host = self.eye_host.text().strip()
-        server = self.server_host.text().strip()
-        if not host or not server:
-            self.error.setText('地址不能为空。')
-            return
-        if any(ch.isspace() for ch in host + server):
-            self.error.setText('地址里不能有空格。')
-            return
-        self.accept()
-
-    def values(self) -> Dict[str, object]:
-        return {
-            'eye_host': self.eye_host.text().strip(),
-            'eye_port': int(self.eye_port.value()),
-            'server_host': self.server_host.text().strip(),
-            'server_port': int(self.server_port.value()),
-        }
-
-
 def save_network(values: Dict[str, object], path: Optional[str] = None) -> List[str]:
-    """把四个地址写回 config.ini，返回失败信息（空列表 = 成功）。"""
+    """把四个地址写回 config.ini，返回错误信息（空列表 = 成功）。"""
     return update_ini_values(path or CONFIG_PATH, {
         ('devices', 'eye_tcp_host'): str(values['eye_host']),
         ('devices', 'eye_tcp_port'): str(values['eye_port']),

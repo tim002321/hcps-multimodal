@@ -108,10 +108,6 @@ class PrepPage(BasePage):
         banner_row.addWidget(self.banner, 1)
         self.overall_pill = pill('未连接', theme.PALETTE['text_dim'], '#F0F0F0', '#B0B0B0')
         banner_row.addWidget(self.overall_pill, 0)
-        self.net_button = QPushButton('网络设置')
-        self.net_button.setToolTip('改眼动仪地址与服务器地址（写回 config.ini）')
-        self.net_button.clicked.connect(self.window_ref.open_network_settings)
-        banner_row.addWidget(self.net_button, 0)
         self.content.addLayout(banner_row)
 
         self.device_items = list(self.DEVICES)
@@ -1918,38 +1914,23 @@ class MonitorWindow(QMainWindow):
         self.status_right.setText(text)
         self.status_right.setToolTip(text)
 
-    def open_network_settings(self) -> None:
-        """「网络设置」：改眼动仪与服务器地址，写回 config.ini 并立即生效。
+    def apply_network(self, values: Dict[str, Any]) -> List[str]:
+        """保存眼动仪与服务器地址：写回 config.ini → 刷状态栏 → 眼动仪重连。
 
-        两处地址是分开的两个东西：
-          * 眼动仪地址 —— 改了要断开重连（`run_monitor` 给的 `eye_restart` 回调负责）；
-          * 服务器地址 —— 总线上传用（现在只是显示与预留），改完刷状态栏即可。
+        `values` = {eye_host, eye_port, server_host, server_port}。
+        返回写盘失败信息（空列表表示全部成功）。入口在「眼动仪」页的地址表单里。
         """
-        from PyQt5.QtWidgets import QDialog
+        from ui.network import save_network, with_network
 
-        from ui.network import NetworkDialog, save_network, with_network
-
-        dialog = NetworkDialog(self.cfg, self)
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        values = dialog.values()
         errors = save_network(values)
-        # Config 是 frozen dataclass：换一个新对象，页面读 window.cfg 的地方跟着变
+        # Config 是 frozen dataclass：换新对象，页面读 window.cfg 的地方跟着变
         self.cfg = with_network(self.cfg, values)
-
-        self.session_info['server'] = '{}:{}'.format(values['server_host'], values['server_port'])
+        self.session_info['server'] = '{}:{}'.format(values['server_host'],
+                                                    values['server_port'])
         self._refresh_session_info()
-
         if self.eye_restart is not None:
-            try:
-                self.eye_service = self.eye_restart(values['eye_host'], values['eye_port'])
-            except Exception as exc:                      # noqa: BLE001
-                QMessageBox.warning(self, '眼动仪重连失败', str(exc))
-
-        if errors:
-            QMessageBox.warning(self, '配置没写全', '\n'.join(errors))
-            return
-        self.status_text.setText('网络设置已保存')
+            self.eye_service = self.eye_restart(values['eye_host'], values['eye_port'])
+        return errors
 
     # ------------------------------------------------------------- 阶段门控
     def page_index(self, name: str) -> int:
