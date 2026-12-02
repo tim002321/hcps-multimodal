@@ -121,6 +121,15 @@ def test_latency(tmp):
     check('p95 可读', isinstance(summary['writer_wait']['p95_ms'], float))
     check('描述句含阈值', '阈值 50 ms' in describe(summary), describe(summary))
 
+    from core.latency import record_to
+    record_to(db)
+    db.commit()
+    import sqlite3
+    conn = sqlite3.connect(db.db_path)
+    rows = conn.execute('SELECT COUNT(*) FROM latency_stats').fetchone()[0]
+    conn.close()
+    check('延时统计可写入会话库', rows == 1, str(rows))
+
 
 def test_eye_decimation():
     print('\n[4] 眼动入库抽稀')
