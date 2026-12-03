@@ -338,13 +338,17 @@ def _load_groups(conn: sqlite3.Connection, table: str) -> Dict[str, List[Any]]:
 def _pupil_of(values: List[Any]) -> Optional[float]:
     """从 eye_data 一行的 JSON 里取瞳孔（左右有效值的平均）。
 
-    两条接入路线（TCP 26 字段 / UDP 15 项）落库时都归一到 `left_pupil` /
-    `right_pupil`，所以这里不用区分；两个都无效（设备给 -1，入库为 None）返回 None。
+    三条接入路线的字段名不同，这里都要认：
+    * TCP 26 字段 / UDP 15 项 → 落库归一到 `left_pupil` / `right_pupil`
+    * MediaPipe 摄像头眼动（2026-12 接入）→ 单值 `pupil_mm`（已是左右平均）
+    只认前两个的话，摄像头那批数据会被整体当成无效值丢掉（实测 2639 行读到 0 个包）。
     """
     for item in values:
         if isinstance(item, dict):
             numbers = [float(item[key]) for key in ('left_pupil', 'right_pupil')
                        if isinstance(item.get(key), (int, float))]
+            if not numbers and isinstance(item.get('pupil_mm'), (int, float)):
+                numbers = [float(item['pupil_mm'])]
         elif isinstance(item, (int, float)):
             numbers = [float(item)]
         else:
