@@ -1814,8 +1814,9 @@ class CameraPage(BasePage):
     def _draw_faces(self, frame) -> None:
         """把推理线程给的人脸框叠到画面上。
 
-        只框脸模式（face_only）统一画绿色框、不标数字 —— 没有张嘴概率可标；
-        完整模式下张嘴标红、闭合标绿。
+        一律画绿色框、不标张嘴概率。哈欠判定（face_only=false 时）只写
+        `yawn_events` 表供事后分析，实时画面不暴露判定结果——按现场要求
+        （2026-12-03）：框脸留着，哈欠"默默入库"，界面上不显示。
         """
         import cv2
 
@@ -1823,20 +1824,9 @@ class CameraPage(BasePage):
         if state is None:
             return
         snapshot = state.snapshot()
-        if not snapshot.faces:
-            return
-        if snapshot.face_only:
-            for x1, y1, x2, y2, _prob in snapshot.faces:
-                cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 200, 80), 2)
-            return
-        threshold = snapshot.threshold or 0.5
-        for face in snapshot.faces:
-            x1, y1, x2, y2, prob = face
-            color = (0, 0, 235) if prob >= threshold else (0, 200, 80)   # BGR
-            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-            # 概率是纯数字，用 cv2 画不会遇到中文乱码；状态文案由指标块显示
-            cv2.putText(frame, '{:.2f}'.format(prob), (x1 + 4, max(14, y1 - 6)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
+        for face in (snapshot.faces or []):
+            x1, y1, x2, y2 = face[0], face[1], face[2], face[3]
+            cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 200, 80), 2)
 
     def _set_db_path(self, path: str) -> None:
         """库路径只显示末尾两段，完整路径挂到 tooltip。
