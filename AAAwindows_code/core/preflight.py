@@ -22,8 +22,26 @@ from typing import Iterable, List
 
 # 项目根：本文件在 core/ 下
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _detect_expected_python() -> str:
+    """找出项目自带的虚拟环境解释器。
+
+    原来这里写死 `.venv`，但这套工程实际用的 venv 叫 `shifeiyuantwo`
+    （由 anaconda 的 python 3.11.5 建的），`.venv` 根本不存在——
+    结果启动失败时的提示一直指向一个不存在的路径，照着做还是打不开。
+    现在按常见名字挨个探，探不到再退回 `.venv` 那个默认位置。
+    """
+    root = os.path.dirname(PROJECT_ROOT)
+    for name in ('.venv', 'shifeiyuantwo', 'venv', 'env'):
+        candidate = os.path.join(root, name, 'Scripts', 'python.exe')
+        if os.path.isfile(candidate):
+            return candidate
+    return os.path.join(root, '.venv', 'Scripts', 'python.exe')
+
+
 # 用于展示的原始大小写路径
-EXPECTED_PYTHON = os.path.join(os.path.dirname(PROJECT_ROOT), '.venv', 'Scripts', 'python.exe')
+EXPECTED_PYTHON = _detect_expected_python()
 # 用于比较的规范化路径（Windows 下 normcase 会转小写并统一斜杠）
 _EXPECTED_KEY = os.path.normcase(EXPECTED_PYTHON)
 
