@@ -1477,6 +1477,10 @@ class PlaybackPage(BasePage):
         if not frame:
             return
         jpeg, index, _stamp = frame
+        if not jpeg:
+            # 老库 camera_frames 里有 jpeg 为空的行（图不落盘只剩索引），
+            # 空 buffer 喂给 imdecode 会抛 cv2.error，槽里每帧刷一次 traceback
+            return
         now = time.time()
         if index == getattr(self, '_camera_index', None) and \
                 now - getattr(self, '_camera_at', 0.0) < 0.15:
@@ -1776,6 +1780,8 @@ class CameraPage(BasePage):
             self.status_pill.setText('采集中')
             self._starting_at = 0.0
         jpeg, index, stamp = latest
+        if not jpeg:
+            return
         frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             return
