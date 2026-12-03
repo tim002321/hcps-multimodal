@@ -143,7 +143,8 @@ class EyeTcpReceiver(threading.Thread):
 
     def __init__(self, recorder=None, host: str = '192.168.2.98', port: int = 7901,
                  status=None, debug: bool = False, idle_warn_sec: float = 10.0,
-                 connect_timeout: float = 5.0, writer=None, forwarder=None):
+                 connect_timeout: float = 5.0, writer=None, forwarder=None,
+                 store_hz: float = 0.0, source_hz: float = 118.0):
         super().__init__(name='eye-tcp-receiver', daemon=True)
         self.recorder = recorder
         # 写库线程（core.writer_thread.SensorWriter）。给了就 submit 进队列，
@@ -152,6 +153,14 @@ class EyeTcpReceiver(threading.Thread):
         self.writer = writer
         # 422 转发（可选）：每帧把瞳孔旁路一帧过去，不影响入库
         self.forwarder = forwarder
+        # 入库抽稀：store_hz<=0 或 >= source_hz 表示逐帧入库；否则每 N 帧存一次。
+        # 只影响写库，不影响界面刷新与转发（那两条仍按原始帧率走）。
+        self.store_hz = float(store_hz or 0.0)
+        self.source_hz = float(source_hz or 118.0)
+        self._store_step = (max(1, int(round(self.source_hz / self.store_hz)))
+                            if 0 < self.store_hz < self.source_hz else 1)
+        self._store_counter = 0
+        self.skipped = 0
         self.host = host
         self.port = int(port)
         self.status = status
@@ -198,6 +207,8 @@ class EyeTcpReceiver(threading.Thread):
                 'failed': self.failed,
                 'written': self.written,
                 'write_errors': self.write_errors,
+                'skipped': self.skipped,
+                'store_step': self._store_step,
                 'rate': self._rate(),
                 'clock_offset': self.clock_offset,
                 'last_error': self.last_error,
@@ -308,6 +319,7 @@ class EyeTcpReceiver(threading.Thread):
                 self._check_idle()
 
     def _handle(self, obj: Dict[str, Any]) -> None:
+        received_at = time.monotonic()      # 解析+排队+写库的计时起点
         row = frame_of(obj)
         with self._lock:
             self.received += 1
@@ -333,16 +345,25 @@ class EyeTcpReceiver(threading.Thread):
             except Exception:                        # noqa: BLE001 - 转发失败不影响收流
                 pass
 
-        if self.recorder is not None:
+        store_it = True
+        if self._store_step > 1:
+            self._store_counter += 1
+            store_it = (self._store_counter % self._store_step) == 0
+            if not store_it:
+                self.skipped += 1
+
+        if self.recorder is not None and store_it:
             ts = now_str()
             if self.writer is not None:
                 # 与心电/手环同一条写库队列：串行执行，天然与「切换会话」的换库互斥
-                self.writer.submit(lambda row=row, ts=ts: self.recorder.record_eye_tcp(row, ts))
+                self.writer.submit(
+                    lambda row=row, ts=ts, t0=received_at:
+                    self.recorder.record_eye_tcp(row, ts, enqueued_at=t0))
                 with self._lock:
                     self.written += 1
             else:
                 try:
-                    self.recorder.record_eye_tcp(row, ts=ts)
+                    self.recorder.record_eye_tcp(row, ts=ts, enqueued_at=received_at)
                     with self._lock:
                         self.written += 1
                 except Exception as exc:                 # noqa: BLE001 - 写库失败不拖垮收流

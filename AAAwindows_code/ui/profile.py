@@ -45,11 +45,11 @@ DEVICE_CHOICES = [
 # 所以在登录界面仍然默认不勾 —— 免得用户以为勾上就该有数字。
 DEVICE_TIPS = {
     'emg': '预留设备：页面可用，但当前版本不产生数据',
-    'eye': '需先在 config.ini 把 eye_enabled 改成 true（或启动加 --eye）才会开始收数',
+    'eye': '勾选后在「设备准备」页填眼动仪地址并连接（默认 TCP 192.168.2.98:7901）',
 }
 
 # 真正能产出数据的设备；其余都是预留
-DATA_DEVICES = ('ecg', 'bracelet', 'camera')
+DATA_DEVICES = ('ecg', 'bracelet', 'camera', 'eye')
 
 # 登录界面专用样式：面向客户演示，字号比主界面再大一档
 LOGIN_QSS = """
@@ -90,7 +90,8 @@ class Profile:
     name: str                       # 人员姓名（第一级目录）
     task: str                       # 任务名
     started_at: datetime            # 时间（目录名后缀）
-    server_host: str = '127.0.0.1'  # 总线上传地址
+    server_host: str = '127.0.0.1'  # 总线上传地址（在设备准备页配置）
+    local_ip: str = ''              # 本机地址（登录页确认后可能已被修改）
     # 这次要用哪些测量工具。键与 ui/replay.py 的 INSTRUMENTS 对齐。
     devices: Tuple[str, ...] = ('ecg', 'bracelet', 'camera')
     # 'record' 采集新数据 | 'review' 不进采集，直接看历史（回放 + 分析）
@@ -114,11 +115,18 @@ class Profile:
 
 
 def local_ip() -> str:
-    """本机在局域网里的地址（登录界面只显示，不允许改）。
+    """本机在局域网里的地址（登录界面默认值，可在确认后修改）。
 
     用 UDP 连一下外部地址取默认出口 IP —— 不会真的发包，只是查路由表，
     所以没网也能拿到本机网卡地址；实在拿不到就退回主机名解析。
     """
+    try:
+        from core import netcfg
+        value = netcfg.current_ip()
+        if value:
+            return value
+    except Exception:                        # noqa: BLE001 - 取不到就退回下面的探测
+        pass
     for probe in (('8.8.8.8', 80), ('223.5.5.5', 53)):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
@@ -154,7 +162,8 @@ class ProfileDialog(QDialog):
         # 即使窗口管理器不认 showMaximized，界面也不会缩成巴掌大。
         self.setMinimumSize(theme.scaled(900), theme.scaled(640))
         self.setStyleSheet(theme.QSS + LOGIN_QSS)
-        # IP 改成自动读取本机地址后，cfg 暂时用不上了（保留参数以兼容调用方）
+        # cfg 保留：服务器地址等默认值从它取（本机 IP 走系统读取/确认修改）
+        self.cfg = cfg
 
         root = QVBoxLayout(self)
         root.setContentsMargins(40, 32, 40, 32)
@@ -218,11 +227,15 @@ class ProfileDialog(QDialog):
             self.host_group.addButton(button)
 
         self.ip_edit = QLineEdit(local_ip())
-        self.ip_edit.setReadOnly(True)          # 只显示，不给改
-        self.ip_edit.setToolTip('本机地址，自动读取，不可修改')
-        self.ip_edit.setStyleSheet('background-color: #F0F0F0; color: #555555;')
-        form.addRow(self._form_label('IP'), self.ip_edit)
+        self.ip_edit.setToolTip('默认为当前本机地址。改动会真的修改本机网卡 IPv4（需管理员权限），'
+                                '点「开始」时二次确认后才生效；不改就保持现状。')
+        form.addRow(self._form_label('本机 IP'), self.ip_edit)
         body.addLayout(form)
+
+        self.ip_hint = label('默认取当前网卡地址；修改会改动本机网络设置（需管理员），点「开始」时确认后生效',
+                             'LoginSub')
+        self.ip_hint.setStyleSheet('color: #7A7A7A; font-size: 12pt;')
+        body.addWidget(self.ip_hint)
 
         self.host_hint = label('请确认 IP 地址和上位机的地址一致，可连接', 'LoginSub')
         self.host_hint.setStyleSheet('color: #C00000; font-size: 13pt;')
@@ -292,7 +305,8 @@ class ProfileDialog(QDialog):
             name=self.name_edit.text().strip() or '临时',
             task=self.task_edit.text().strip() or '未命名任务',
             started_at=started,
-            server_host=self.ip_edit.text().strip() or '127.0.0.1',
+            server_host=getattr(self.cfg, 'server_host', '127.0.0.1') or '127.0.0.1',
+            local_ip=self.ip_edit.text().strip(),
             devices=devices or ('ecg',),
             mode='review' if self.review_radio.isChecked() else 'record',
             host_mode='host' if self.host_radio.isChecked() else 'ground',
@@ -305,7 +319,56 @@ class ProfileDialog(QDialog):
         if not self.name_edit.text().strip():
             self.name_edit.setFocus()
             return
+        if not self._confirm_local_ip():
+            return
         self.accept()
+
+    def _confirm_local_ip(self) -> bool:
+        """本机 IP 有改动时：校验 → 确认框 → 真正改网卡。返回是否继续启动。
+
+        规则（按需求）：默认显示当前地址；不改就不动；要改必须确认；
+        改失败就拦在这里，不带着错误地址进采集。
+        """
+        from PyQt5.QtWidgets import QMessageBox
+
+        from core import netcfg
+
+        wanted = self.ip_edit.text().strip()
+        ok, reason = netcfg.validate_ip(wanted)
+        if not ok:
+            QMessageBox.warning(self, 'IP 地址无效', reason)
+            return False
+
+        plan = netcfg.plan_change(wanted)
+        if not plan.get('ok'):
+            QMessageBox.warning(self, '读不到网卡配置', plan.get('error') or '未知原因')
+            return False
+        if not plan.get('changed'):
+            return True                                   # 没改，直接开始
+
+        mask_note = plan['mask']
+        if plan.get('mask_from') != '当前网卡':
+            mask_note += '（{}）'.format(plan['mask_from'])
+        answer = QMessageBox.question(
+            self, '确认修改本机 IP',
+            '将修改网卡「{}」的 IPv4 地址：\n\n'
+            '    当前：{}\n    改为：{}\n    掩码：{}\n    网关：{}\n\n'
+            '这会短暂断开网络，正在连接的上位机/共享目录可能中断。继续？'
+            .format(plan['adapter'], plan['old_ip'] or '（无）', plan['new_ip'],
+                    mask_note, plan['gateway'] or '（无，保持不设）'),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            self.ip_edit.setText(plan['old_ip'])
+            return False
+
+        ok, detail = netcfg.apply_ip(plan)
+        if not ok:
+            QMessageBox.warning(
+                self, '修改失败',
+                '{}'.format(detail) + '\n\n可以先用「取消」退出，改用系统网络设置手动修改。')
+            return False
+        QMessageBox.information(self, '已修改', '本机地址已改为 {}。'.format(plan['new_ip']))
+        return True
 
     # ------------------------------------------------------------------
     def profile(self) -> Profile:

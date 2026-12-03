@@ -108,11 +108,11 @@ def describe(summary: Optional[Dict[str, Any]] = None, limit_ms: float = 50.0) -
     """界面一行：平台内各段延时的 p95，超阈值标红由调用方决定。"""
     summary = summary or LATENCY.summary()
     parts = []
-    for key, label in (('writer_wait', '写库排队'), ('eye_pipe', '眼动链路'),
-                       ('forward', '转发')):
+    for key, label in (('writer_wait', '写库排队'), ('db_write', '写库耗时'),
+                       ('eye_pipe', '眼动链路'), ('forward', '转发')):
         item = summary.get(key)
         if isinstance(item, dict):
             parts.append('{} p95 {:.1f} ms'.format(label, item['p95_ms']))
     if not parts:
-        return '延时统计：尚未采到样本'
+        return '延时统计：等待数据（开始采集后按 30 秒统计一次）'
     return '延时统计（平台内）：' + '　·　'.join(parts) + '（阈值 {:.0f} ms）'.format(limit_ms)

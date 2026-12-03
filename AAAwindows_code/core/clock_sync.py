@@ -83,6 +83,7 @@ def probe() -> Dict[str, Any]:
         info['error'] = info['error'] or '未解析到时钟源（时间服务可能未启动）'
         # 服务没起是现场最常见的情况，把话说清楚，别让人去猜（0x80070426 就是它）
         if '0x80070426' in text or '服务尚未启动' in text:
+            info['service_down'] = True
             info['error'] = ('Windows 时间服务未启动（0x80070426）：'
                              'services.msc 里启动 Windows Time 后重启程序即可读到偏差')
     return info
@@ -105,10 +106,17 @@ def record(storage, info: Optional[Dict[str, Any]] = None, table: str = 'time_sy
 
 
 def describe(info: Optional[Dict[str, Any]], warn_sec: float = 1.0) -> tuple[str, str]:
-    """给界面用的一句话 + 颜色档位（ok / warn / bad / unknown）。"""
+    """给界面用的一句话 + 颜色档位（ok / warn / bad / unknown）。
+
+    措辞原则：**服务没开不等于"功能坏了"**。这时本机照样按 CMOS 走，只是没有一个
+    外部基准可以算偏差，所以文案要说清"时间可用、偏差不可测"，而不是甩一串错误码。
+    """
     if not info:
         return '本机时钟：未检测', 'unknown'
     if not info.get('available'):
+        if info.get('service_down'):
+            return ('本机时钟：本地 CMOS（Windows 时间服务未启动，偏差不可测）'
+                    '，可点「启动时间服务」'), 'warn'
         return '本机时钟：{}'.format(info.get('error') or '未取到时钟源'), 'unknown'
 
     source = info.get('source') or '（未知源）'
@@ -118,3 +126,63 @@ def describe(info: Optional[Dict[str, Any]], warn_sec: float = 1.0) -> tuple[str
     millis = offset * 1000.0
     level = 'bad' if abs(offset) >= warn_sec else 'ok'
     return '本机时钟：{}，偏差 {:+.0f} ms'.format(source, millis), level
+
+
+def resync(timeout: float = 15.0) -> tuple[bool, str]:
+    """让系统立刻同步一次时钟（w32tm /resync）。
+
+    需要 Windows Time 服务在运行，且通常要管理员权限；失败时把原因原样带回去，
+    不要吞掉——现场最常见的就是"服务没开"和"没有权限"两种。
+    """
+    try:
+        completed = subprocess.run(['w32tm', '/resync'], capture_output=True,
+                                   timeout=timeout)
+    except FileNotFoundError:
+        return False, 'w32tm 不可用'
+    except subprocess.TimeoutExpired:
+        return False, '校时超时（{} 秒）'.format(int(timeout))
+    raw = (completed.stdout or b'') + (completed.stderr or b'')
+    text = ''
+    for encoding in ('gbk', 'utf-8'):
+        try:
+            text = raw.decode(encoding).strip()
+            break
+        except UnicodeDecodeError:
+            continue
+    text = text or raw.decode('utf-8', 'replace').strip()
+    ok = completed.returncode == 0 and ('成功' in text or 'successful' in text.lower())
+    if ok:
+        return True, text or '校时成功'
+    return False, text or '校时失败（返回码 {}）'.format(completed.returncode)
+
+
+def ensure_service(timeout: float = 20.0) -> tuple[bool, str]:
+    """尝试启动 Windows Time 服务（net start w32time）。
+
+    启动服务需要管理员权限；没有权限时返回失败原因，由界面提示"以管理员身份运行"。
+    """
+    try:
+        completed = subprocess.run(['net', 'start', 'w32time'], capture_output=True,
+                                   timeout=timeout)
+    except FileNotFoundError:
+        return False, 'net 命令不可用'
+    except subprocess.TimeoutExpired:
+        return False, '启动服务超时（{} 秒）'.format(int(timeout))
+
+    raw = (completed.stdout or b'') + (completed.stderr or b'')
+    text = ''
+    for encoding in ('gbk', 'utf-8'):
+        try:
+            text = raw.decode(encoding).strip()
+            break
+        except UnicodeDecodeError:
+            continue
+    text = text or raw.decode('utf-8', 'replace').strip()
+
+    if completed.returncode == 0:
+        return True, text or '服务已启动'
+    if '已经启动' in text or 'already been started' in text.lower():
+        return True, '服务已经在运行'
+    if '拒绝访问' in text or 'access is denied' in text.lower():
+        return False, '权限不足：请用管理员身份运行本程序后再试'
+    return False, text or '启动失败（返回码 {}）'.format(completed.returncode)

@@ -21,9 +21,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import subprocess
 import sys
 import threading
-from dataclasses import replace
 from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
@@ -212,7 +212,33 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def ensure_admin() -> None:
+    """启动即提权：已打包 exe 由 manifest（uac_admin=True）负责，脚本运行在这里兜一层。
+
+    用户点了"否"不退出：采集本身不需要管理员，只有改本机 IP、启动时间服务会失败，
+    那些操作会在界面上明确提示权限不足。
+    """
+    if os.name != 'nt' or '--no-elevate' in sys.argv or os.environ.get('HCP_NO_ELEVATE'):
+        return
+    try:
+        import ctypes
+        if ctypes.windll.shell32.IsUserAnAdmin():
+            return
+        exe = sys.executable
+        if getattr(sys, 'frozen', False):
+            params = subprocess.list2cmdline(sys.argv[1:])
+        else:
+            params = subprocess.list2cmdline([os.path.abspath(sys.argv[0])] + sys.argv[1:])
+        code = ctypes.windll.shell32.ShellExecuteW(None, 'runas', exe, params, None, 1)
+        if code > 32:
+            sys.exit(0)                      # 已拉起提权进程，当前进程退出
+        print('[权限] 未获得管理员权限，以普通权限运行（改本机 IP 需管理员）', flush=True)
+    except Exception as exc:                 # noqa: BLE001 - 提权失败不该拦住启动
+        print('[权限] 提权尝试失败：{}'.format(exc), flush=True)
+
+
 def main(argv: Optional[list] = None) -> int:
+    ensure_admin()
     args = parse_args(argv)
     cfg = Config.load()
 
@@ -264,16 +290,35 @@ def main(argv: Optional[list] = None) -> int:
 
     storage = SensorDB(commit_interval=cfg.commit_interval, commit_rows=cfg.commit_rows,
                        session_subdir=session_subdir)
-    # 422 串口转发（协议 1.2a-8）：配置里 enabled=true 才起，起不来只打日志
-    forwarder: Optional[SerialForwarder] = None
-    if cfg.forward_enabled:
-        forwarder = SerialForwarder(cfg.forward_port, baud=cfg.forward_baud,
-                                    hz=cfg.forward_hz, status=status)
-        forwarder.start()
-        print('[转发] 已启动 {} @ {}，限速 {:g} 帧/秒'.format(
-            cfg.forward_port, cfg.forward_baud, cfg.forward_hz), flush=True)
+    # 数据转发（协议 1.2a-8）：串口/以太网，配置里 enabled=true 时开机即起；
+    # 界面上也可以随时启停（验收时要现场演示"速率可配、链路可切"，不能逼人改 ini）
+    forward_holder: Dict[str, Optional[SerialForwarder]] = {'service': None}
 
-    recorder = MonitorRecorder(storage, buffers, forwarder=forwarder)
+    def start_forward() -> Optional[SerialForwarder]:
+        current = forward_holder['service']
+        if current is not None and current.is_alive():
+            return current
+        service = SerialForwarder(cfg.forward_port, baud=cfg.forward_baud,
+                                  hz=cfg.forward_hz, status=status,
+                                  link=cfg.forward_link, host=cfg.forward_host,
+                                  net_port=cfg.forward_net_port)
+        service.start()
+        forward_holder['service'] = service
+        recorder.forwarder = service
+        print('[转发] 已启动 {}，限速 {:g} 帧/秒'.format(service.target, cfg.forward_hz),
+              flush=True)
+        return service
+
+    def stop_forward() -> None:
+        service = forward_holder['service']
+        if service is not None:
+            service.stop()
+            forward_holder['service'] = None
+        recorder.forwarder = None
+        print('[转发] 已停止', flush=True)
+
+    recorder = MonitorRecorder(storage, buffers)
+    forwarder = start_forward() if cfg.forward_enabled else None
     writer = SensorWriter(recorder, flush_interval=cfg.flush_interval)
     writer.start()
 
@@ -324,7 +369,8 @@ def main(argv: Optional[list] = None) -> int:
             service = EyeTcpReceiver(recorder=recorder, host=cfg.eye_tcp_host,
                                      port=cfg.eye_tcp_port, status=status, writer=writer,
                                      forwarder=forwarder, debug=cfg.eye_debug,
-                                     idle_warn_sec=cfg.eye_idle_warn)
+                                     idle_warn_sec=cfg.eye_idle_warn,
+                                     store_hz=getattr(cfg, 'eye_store_hz', 0.0))
         else:
             service = EyeReceiver(recorder=recorder, port=cfg.eye_udp_port,
                                   bind_host=cfg.eye_bind, status=status, writer=writer,
@@ -364,8 +410,8 @@ def main(argv: Optional[list] = None) -> int:
             'source': ('回看历史' if review_only else
                        ('回放' if args.replay else ('仅界面' if args.no_ble else '实时蓝牙'))),
             'subject': '{} / {}'.format(profile.name, profile.task) if profile else '临时会话',
-            'server': '{}:{}'.format(profile.server_host, cfg.server_port) if profile
-                      else '{}:{}'.format(cfg.server_host, cfg.server_port),
+            'server': '{}:{}'.format(cfg.server_host, cfg.server_port),
+            'local_ip': (getattr(profile, 'local_ip', '') if profile else '') or cfg.local_ip,
             # 启动时勾的测量工具决定注册哪些页面；没勾就不出现在导航里
             'devices': tuple(profile.devices) if profile else ('ecg', 'bracelet', 'camera'),
             'review_only': review_only,
@@ -380,6 +426,7 @@ def main(argv: Optional[list] = None) -> int:
         eye_restart=restart_eye,
         clock_info=clock_info,
         forwarder=forwarder,
+        forward_control={'start': start_forward, 'stop': stop_forward},
         config=cfg,
     )
     window.show()

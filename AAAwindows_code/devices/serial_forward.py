@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import queue
+import socket
 import struct
 import threading
 import time
@@ -111,19 +112,32 @@ def decode_frame(frame: bytes) -> Optional[Dict[str, Any]]:
     return {'version': version, 'kind': kind, 'seq': seq, 'ts_ms': ts_ms, 'channels': channels}
 
 
-class SerialForwarder(threading.Thread):
-    """422 串口转发线程：offer() 非阻塞入队，本线程负责限速与写串口。"""
+class FrameForwarder(threading.Thread):
+    """转发线程：offer() 非阻塞入队，本线程负责限速与发送。
 
-    def __init__(self, port: str, baud: int = 115200, hz: float = 50.0,
-                 queue_size: int = 2000, status=None, name: str = 'serial-forward'):
+    支持三种链路（协议 1.2a-8 的「422 串口/以太网」）：
+        link='serial'  RS-422（USB-422 转换器，pyserial）
+        link='udp'     以太网 UDP，单向发往记录系统
+        link='tcp'     以太网 TCP 客户端，断线自动重连
+    三种链路用**同一套帧格式**（见本文件头），接收端只按字节流解析。
+    """
+
+    def __init__(self, port: str = 'COM3', baud: int = 115200, hz: float = 50.0,
+                 queue_size: int = 2000, status=None, link: str = 'serial',
+                 host: str = '127.0.0.1', net_port: int = 9000,
+                 name: str = 'frame-forward'):
         super().__init__(name=name, daemon=True)
-        self.port = port
+        self.serial_port = port
         self.baud = int(baud)
         self.hz = float(hz)
         self.status = status
+        self.link = (link or 'serial').strip().lower()
+        self.host = host or '127.0.0.1'
+        self.net_port = int(net_port or 9000)
         self.queue: 'queue.Queue[tuple]' = queue.Queue(maxsize=queue_size)
         self._stop_event = threading.Event()
         self._serial = None
+        self._sock = None
         self.seq = 0
         self.sent = 0
         self.dropped = 0
@@ -139,7 +153,8 @@ class SerialForwarder(threading.Thread):
         """把一个待发帧塞进队列；队列满就丢（统计里记 dropped）。"""
         if self._stop_event.is_set():
             return False
-        item = (kind, channels, int(ts_ms if ts_ms is not None else time.time() * 1000))
+        item = (kind, channels, int(ts_ms if ts_ms is not None else time.time() * 1000),
+                time.monotonic())
         try:
             self.queue.put_nowait(item)
             return True
@@ -147,15 +162,32 @@ class SerialForwarder(threading.Thread):
             self.dropped += 1
             return False
 
+    @property
+    def target(self) -> str:
+        """界面上显示的链路目标。"""
+        if self.link == 'serial':
+            return '{} @ {}'.format(self.serial_port, self.baud)
+        return '{} {}:{}'.format(self.link.upper(), self.host, self.net_port)
+
     def stats(self) -> Dict[str, Any]:
-        return {'port': self.port, 'baud': self.baud, 'hz': self.hz,
+        return {'link': self.link, 'target': self.target, 'port': self.serial_port,
+                'baud': self.baud, 'hz': self.hz,
                 'connected': self._connected, 'sent': self.sent,
                 'dropped': self.dropped, 'errors': self.errors,
                 'bytes': self.bytes_sent, 'queued': self.queue.qsize(),
                 'last_error': self.last_error}
 
-    # ------------------------------------------------------------ 线程主体
+    # ------------------------------------------------------------ 打开链路
     def _open(self) -> bool:
+        if self.link == 'serial':
+            return self._open_serial()
+        if self.link in ('udp', 'tcp'):
+            return self._open_net()
+        self.last_error = '未知链路：{}'.format(self.link)
+        self._set_status('error', self.last_error)
+        return False
+
+    def _open_serial(self) -> bool:
         try:
             import serial
         except ImportError as exc:
@@ -163,13 +195,31 @@ class SerialForwarder(threading.Thread):
             self._set_status('error', self.last_error)
             return False
         try:
-            self._serial = serial.Serial(self.port, self.baud, timeout=0.05,
+            self._serial = serial.Serial(self.serial_port, self.baud, timeout=0.05,
                                          write_timeout=0.5)
             self._connected = True
-            self._set_status('connected', '{} @ {}'.format(self.port, self.baud))
-            print('[转发] 已打开 {} @ {}'.format(self.port, self.baud), flush=True)
+            self._set_status('connected', self.target)
+            print('[转发] 已打开 {}'.format(self.target), flush=True)
             return True
         except Exception as exc:                       # noqa: BLE001 - 串口异常类型很多
+            self._connected = False
+            self.last_error = str(exc)
+            self._set_status('error', self.last_error)
+            return False
+
+    def _open_net(self) -> bool:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            if self.link == 'tcp':
+                sock.close()
+                sock = socket.create_connection((self.host, self.net_port), timeout=3.0)
+                sock.settimeout(1.0)
+            self._sock = sock
+            self._connected = True
+            self._set_status('connected', self.target)
+            print('[转发] 已就绪 {}'.format(self.target), flush=True)
+            return True
+        except OSError as exc:
             self._connected = False
             self.last_error = str(exc)
             self._set_status('error', self.last_error)
@@ -179,12 +229,12 @@ class SerialForwarder(threading.Thread):
         if self.status is None:
             return
         try:
-            self.status.set('forward', state, self.port, detail)
+            self.status.set('forward', state, self.target, detail)
         except Exception:                              # noqa: BLE001
             pass
 
     def _throttle(self) -> None:
-        """按 hz 限速：不够一个帧间隔就睡到该发的时候，避免把串口打满。"""
+        """按 hz 限速：不够一个帧间隔就等到该发的时候，避免把链路打满。"""
         if self.hz <= 0:
             return
         interval = 1.0 / self.hz
@@ -192,17 +242,27 @@ class SerialForwarder(threading.Thread):
         if wait > 0:
             self._stop_event.wait(wait)
 
+    def _write(self, frame: bytes) -> None:
+        if self.link == 'serial':
+            self._serial.write(frame)
+            self._serial.flush()
+        elif self.link == 'udp':
+            self._sock.sendto(frame, (self.host, self.net_port))
+        else:
+            self._sock.sendall(frame)
+
+    # ------------------------------------------------------------ 线程主体
     def run(self) -> None:
         backoff = 1.0
         while not self._stop_event.is_set():
-            if self._serial is None and not self._open():
+            if not self._connected and not self._open():
                 if self._stop_event.wait(backoff):
                     return
                 backoff = min(backoff * 2, 15.0)
                 continue
             backoff = 1.0
             try:
-                kind, channels, ts_ms = self.queue.get(timeout=0.2)
+                kind, channels, ts_ms, offered_at = self.queue.get(timeout=0.2)
             except queue.Empty:
                 continue
             frame = encode_frame(kind, self.seq, ts_ms, channels)
@@ -210,8 +270,9 @@ class SerialForwarder(threading.Thread):
                 continue
             self._throttle()
             try:
-                self._serial.write(frame)
-                self._serial.flush()
+                self._write(frame)
+                from core.latency import LATENCY
+                LATENCY.mark('forward', (time.monotonic() - offered_at) * 1000.0)
                 self.seq = (self.seq + 1) & 0xFFFF
                 self.sent += 1
                 self.bytes_sent += len(frame)
@@ -221,7 +282,7 @@ class SerialForwarder(threading.Thread):
                 self.last_error = str(exc)
                 self._close()
                 self._set_status('lost', self.last_error)
-                print('[转发] 写串口失败：{}'.format(exc), flush=True)
+                print('[转发] 发送失败：{}'.format(exc), flush=True)
 
     def _close(self) -> None:
         self._connected = False
@@ -231,12 +292,22 @@ class SerialForwarder(threading.Thread):
             except Exception:                          # noqa: BLE001
                 pass
             self._serial = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except Exception:                          # noqa: BLE001
+                pass
+            self._sock = None
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop_event.set()
         self._close()
         if self.is_alive():
             self.join(timeout)
+
+
+# 兼容旧名字（测试与外部脚本按 SerialForwarder 引用）
+SerialForwarder = FrameForwarder
 
 
 # ---------------------------------------------------------------------------

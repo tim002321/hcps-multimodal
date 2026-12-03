@@ -78,21 +78,31 @@ def update_ini_values(path: str, updates: Dict[Tuple[str, str], str]) -> List[st
 
 def save_network(values: Dict[str, object], path: Optional[str] = None) -> List[str]:
     """把四个地址写回 config.ini，返回错误信息（空列表 = 成功）。"""
-    return update_ini_values(path or CONFIG_PATH, {
+    updates = {
         ('devices', 'eye_tcp_host'): str(values['eye_host']),
         ('devices', 'eye_tcp_port'): str(values['eye_port']),
-        ('server', 'host'): str(values['server_host']),
-        ('server', 'port'): str(values['server_port']),
-    })
+    }
+    # 服务器地址已从界面移除（数据转发改用 [forward]），旧调用方仍可传
+    if values.get('server_host'):
+        updates[('server', 'host')] = str(values['server_host'])
+        updates[('server', 'port')] = str(values.get('server_port', 0))
+    if values.get('local_ip'):
+        updates[('net', 'local_ip')] = str(values['local_ip'])
+    return update_ini_values(path or CONFIG_PATH, updates)
 
 
 def with_network(cfg: Config, values: Dict[str, object]) -> Config:
     """Config 是 frozen dataclass，不能原地改；换一个新对象给界面用。"""
     import dataclasses
 
+    extra = {}
+    if values.get('local_ip'):
+        extra['local_ip'] = str(values['local_ip'])
+    if values.get('server_host'):
+        extra['server_host'] = str(values['server_host'])
+        extra['server_port'] = int(values.get('server_port', 0))
     return dataclasses.replace(
         cfg,
         eye_tcp_host=str(values['eye_host']),
         eye_tcp_port=int(values['eye_port']),
-        server_host=str(values['server_host']),
-        server_port=int(values['server_port']))
+        **extra)

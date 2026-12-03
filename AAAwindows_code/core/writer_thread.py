@@ -26,6 +26,8 @@ import queue
 import threading
 import time
 
+from core.latency import LATENCY
+
 
 class SensorWriter:
     """单线程消费者：串行执行提交进来的任务，并周期性提交数据库事务。
@@ -70,9 +72,13 @@ class SensorWriter:
     # 供通知回调调用
     # ------------------------------------------------------------------
     def submit(self, fn):
-        """非阻塞入队一个零参可调用对象（解析/入库/打印等重活）。"""
+        """非阻塞入队一个零参可调用对象（解析/入库/打印等重活）。
+
+        入队时打一个单调时间戳，消费时算「排队等了多久」——协议 1.2a-9 的
+        延时举证就靠这个数（不含设备采集与无线传输）。
+        """
         try:
-            self.queue.put_nowait(fn)
+            self.queue.put_nowait((time.monotonic(), fn))
             self.stats["submitted"] += 1
         except queue.Full:
             # 队列已满：丢弃最旧任务，优先保证新数据入队
@@ -83,7 +89,7 @@ class SensorWriter:
             except queue.Empty:
                 pass
             try:
-                self.queue.put_nowait(fn)
+                self.queue.put_nowait((time.monotonic(), fn))
                 self.stats["submitted"] += 1
             except queue.Full:
                 self.stats["dropped"] += 1
@@ -106,7 +112,7 @@ class SensorWriter:
         """
         done = threading.Event()
         try:
-            self.queue.put_nowait(done.set)
+            self.queue.put_nowait((None, done.set))
         except queue.Full:
             return False
         return done.wait(timeout)
@@ -118,13 +124,16 @@ class SensorWriter:
         last_flush = time.time()
         while True:
             try:
-                fn = self.queue.get(timeout=0.05)
+                item = self.queue.get(timeout=0.05)
             except queue.Empty:
-                fn = None
+                item = None
 
-            if fn is not None:
+            if item is not None:
+                stamp, fn = item if isinstance(item, tuple) else (None, item)
                 try:
                     fn()
+                    if stamp is not None:
+                        LATENCY.mark("writer_wait", (time.monotonic() - stamp) * 1000.0)
                     self.stats["done"] += 1
                 except Exception as e:  # 单个任务失败不影响后续任务
                     self.stats["errors"] += 1
@@ -138,7 +147,7 @@ class SensorWriter:
                 last_flush = now
 
             # 收到停止信号且队列已排空 → 退出
-            if fn is None and self._stop_event.is_set() and self.queue.empty():
+            if item is None and self._stop_event.is_set() and self.queue.empty():
                 break
 
         self._flush()

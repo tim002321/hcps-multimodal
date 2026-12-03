@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -374,6 +375,124 @@ def extract_eda(gsr: Sequence[float], fs: float,
 
 
 # ---------------------------------------------------------------------------
+# 眼动 / 表情 / 体温
+# ---------------------------------------------------------------------------
+
+def extract_pupil(values: Sequence[float], timestamps: Sequence[float]
+                  ) -> Tuple[Optional[Dict[str, Any]], str]:
+    """瞳孔直径（mm）：水平统计 + 变异性 + 变化速率。
+
+    只做「有效瞳孔值」的统计：设备给 -1 的帧在采集端就被丢了，所以这里拿到的是
+    有效序列。变异性用变异系数（SD/均值），比 SD 更好跨被试比较。
+    """
+    arr = np.asarray(values, dtype=float)
+    ts = np.asarray(timestamps, dtype=float)
+    if arr.size < 30:
+        return None, '眼动数据太短（{} 帧，至少 30 帧）'.format(arr.size)
+    span = float(ts[-1] - ts[0]) if ts.size > 1 else 0.0
+    if span < 2.0:
+        return None, '眼动时长不足（{:.1f} 秒，至少 2 秒）'.format(span)
+
+    mean = float(arr.mean())
+    sd = float(arr.std(ddof=1)) if arr.size > 1 else 0.0
+    diff = np.abs(np.diff(arr))
+    features = {
+        '平均瞳孔': round(mean, 3),
+        '标准差': round(sd, 3),
+        '变异系数': round(sd / mean * 100.0, 2) if mean > 1e-9 else None,
+        '最小值': round(float(arr.min()), 3),
+        '最大值': round(float(arr.max()), 3),
+        '变化速率': round(float(diff.sum()) / span, 4) if span > 0 else None,
+        '有效帧数': int(arr.size),
+        '帧率': round((arr.size - 1) / span, 1) if span > 0 else None,
+    }
+    return features, 'ok'
+
+
+def extract_face(events: Optional[Sequence[Dict[str, Any]]], start: float,
+                 end: float) -> Tuple[Optional[Dict[str, Any]], str]:
+    """表情（当前可量化的是哈欠）：次数 / 总时长 / 频次。
+
+    `events=None` 与 `events=[]` 含义不同：前者是**根本没记录**（旧库或没开检测），
+    后者是记录了但一次没打——不能都报 0 次，否则等于把"没测"说成"没发生"。
+    """
+    if events is None:
+        return None, '该会话没有哈欠记录（未开启检测或旧版本录制）'
+    inside = []
+    for item in events:
+        stamp = item.get('time') if isinstance(item, dict) else None
+        if isinstance(stamp, str):
+            try:
+                stamp = datetime.strptime(stamp, '%Y-%m-%d %H:%M:%S.%f').timestamp()
+            except ValueError:
+                stamp = None
+        if stamp is None or start <= float(stamp) <= end:
+            inside.append(item)
+    duration = max(1e-6, end - start)
+    total = 0.0
+    for item in inside:
+        try:
+            total += float(item.get('duration') or 0.0)
+        except (TypeError, ValueError):
+            continue
+    count = len(inside)
+    features = {
+        '哈欠次数': count,
+        '哈欠总时长': round(total, 1),
+        '哈欠频次': round(count / duration * 60.0, 2),
+        '平均单次时长': round(total / count, 2) if count else None,
+    }
+    return features, 'ok'
+
+
+def extract_temperature(values: Sequence[float], timestamps: Sequence[float]
+                        ) -> Tuple[Optional[Dict[str, Any]], str]:
+    """体温：均值 / 斜率（℃/分）/ 波动范围。斜率用最小二乘，抗单点毛刺。"""
+    arr = np.asarray(values, dtype=float)
+    ts = np.asarray(timestamps, dtype=float)
+    if arr.size < 5:
+        return None, '体温数据太少（{} 点，至少 5 点）'.format(arr.size)
+    span = float(ts[-1] - ts[0]) if ts.size > 1 else 0.0
+    slope = None
+    if span >= 5.0:
+        x = ts - ts[0]
+        slope = float(np.polyfit(x, arr, 1)[0] * 60.0)
+    features = {
+        '体温均值': round(float(arr.mean()), 2),
+        '波动范围': round(float(arr.max() - arr.min()), 2),
+        '体温斜率': round(slope, 3) if slope is not None else None,
+        '采样点数': int(arr.size),
+    }
+    return features, 'ok'
+
+
+def _collect_eye(packets, start: float, end: float) -> Tuple[List[float], List[float]]:
+    values: List[float] = []
+    stamps: List[float] = []
+    for ts, kind, decoded in packets:
+        if kind != 'eye' or ts < start or ts > end:
+            continue
+        value = decoded.get('PUPIL')
+        if isinstance(value, (int, float)):
+            values.append(float(value))
+            stamps.append(float(ts))
+    return values, stamps
+
+
+def _collect_temperature(packets, start: float, end: float) -> Tuple[List[float], List[float]]:
+    values: List[float] = []
+    stamps: List[float] = []
+    for ts, kind, decoded in packets:
+        if kind != 'ecg' or ts < start or ts > end:
+            continue
+        temp = (decoded.get('ECG') or {}).get('体温')
+        if isinstance(temp, (int, float)):
+            values.append(float(temp))
+            stamps.append(float(ts))
+    return values, stamps
+
+
+# ---------------------------------------------------------------------------
 # 输出参数（特征）档位
 # ---------------------------------------------------------------------------
 # 协议 1.2a-4 要求「输出参数（时域/频域特征组合）可配置」。这里不做逐项勾选
@@ -384,6 +503,9 @@ FEATURE_PRESETS: Dict[str, Dict[str, Tuple[str, ...]]] = {
         '心电': ('心跳数', 'bpm', 'sdnn', 'rmssd'),
         '手环PPG': ('脉率', '脉间期均值'),
         '皮电GSR': ('皮电均值', '基线(SCL)'),
+        '体温': ('体温均值',),
+        '眼动': ('平均瞳孔', '标准差'),
+        '表情': ('哈欠次数', '哈欠总时长'),
     },
     'standard': {
         '心电': ('心跳数', 'bpm', 'sdnn', 'rmssd', 'pnn50', 'sd1', 'sd2',
@@ -391,6 +513,10 @@ FEATURE_PRESETS: Dict[str, Dict[str, Tuple[str, ...]]] = {
         '手环PPG': ('脉搏波个数', '脉率', '脉间期均值', '脉间期标准差', '脉搏幅度'),
         '皮电GSR': ('皮电均值', '基线(SCL)', '动态范围', '标准差',
                     '反应次数(SCR)', '反应频率(次/分)'),
+        '体温': ('体温均值', '波动范围', '体温斜率', '采样点数'),
+        '眼动': ('平均瞳孔', '标准差', '变异系数', '最小值', '最大值',
+                 '变化速率', '有效帧数', '帧率'),
+        '表情': ('哈欠次数', '哈欠总时长', '哈欠频次', '平均单次时长'),
     },
     # full = 全给（当前实现算出来的都留着）
     'full': {},
@@ -437,7 +563,9 @@ def _block(ok: bool, note: str, features: Optional[Dict[str, Any]] = None,
 
 def analyze_packets(packets, start: Optional[float] = None,
                     end: Optional[float] = None,
-                    preset: str = 'standard') -> Dict[str, Any]:
+                    preset: str = 'standard',
+                    yawn_events: Optional[Sequence[Dict[str, Any]]] = None
+                    ) -> Dict[str, Any]:
     """对一段会话数据做特征提取。
 
     参数 `packets` 是 `ui.replay.load_packets()` 的返回值；`start/end` 为 epoch 秒，
@@ -457,8 +585,9 @@ def analyze_packets(packets, start: Optional[float] = None,
                 '心电': _block(False, '没有数据'),
                 '手环PPG': _block(False, '没有数据'),
                 '皮电GSR': _block(False, '没有数据'),
-                '眼动': _block(False, '眼动仪未接入'),
-                '表情': _block(False, '表情模型未接入')}
+                '体温': _block(False, '没有数据'),
+                '眼动': _block(False, '没有数据'),
+                '表情': _block(False, '没有数据')}
 
     first = packets[0][0]
     last = packets[-1][0]
@@ -469,8 +598,9 @@ def analyze_packets(packets, start: Optional[float] = None,
                 '心电': _block(False, '时间区间为空'),
                 '手环PPG': _block(False, '时间区间为空'),
                 '皮电GSR': _block(False, '时间区间为空'),
-                '眼动': _block(False, '眼动仪未接入'),
-                '表情': _block(False, '表情模型未接入')}
+                '体温': _block(False, '没有数据'),
+                '眼动': _block(False, '没有数据'),
+                '表情': _block(False, '没有数据')}
 
     result: Dict[str, Any] = {'区间': (start, end, end - start)}
 
@@ -501,11 +631,26 @@ def analyze_packets(packets, start: Optional[float] = None,
                          else (None, '区间内没有皮电数据'))
         result['皮电GSR'] = _block(bool(eda), eda_note, eda, gsr_fs, len(gsr))
 
-    result['眼动'] = _block(False, '眼动仪未接入（预留）')
-    result['表情'] = _block(False, '表情模型未接入（预留 YOLO）')
+    # 眼动：瞳孔统计（TCP/UDP 两条路线落库的键已统一，这里不区分）
+    eye_values, eye_ts = _collect_eye(packets, start, end)
+    pupil, eye_note = (extract_pupil(eye_values, eye_ts) if eye_values
+                       else (None, '区间内没有眼动数据'))
+    result['眼动'] = _block(bool(pupil), eye_note, pupil,
+                            fs=round(1.0 / np.median(np.diff(eye_ts)), 1) if len(eye_ts) > 2 else None,
+                            points=len(eye_values))
+
+    # 体温：来自心电贴的体温通道
+    temp_values, temp_ts = _collect_temperature(packets, start, end)
+    temp, temp_note = (extract_temperature(temp_values, temp_ts) if temp_values
+                       else (None, '区间内没有体温数据'))
+    result['体温'] = _block(bool(temp), temp_note, temp, points=len(temp_values))
+
+    # 表情：哈欠事件由调用方从 yawn_events 表读进来（None = 该库没有这张表）
+    face, face_note = extract_face(yawn_events, start, end)
+    result['表情'] = _block(bool(face), face_note, face)
 
     if preset != 'full':
-        for section in ('心电', '手环PPG', '皮电GSR'):
+        for section in ('心电', '手环PPG', '皮电GSR', '体温', '眼动', '表情'):
             result[section] = filter_features(result[section], preset, section)
         result['档位'] = preset
     else:

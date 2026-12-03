@@ -169,9 +169,37 @@ def _write_xlsx(path: str, tables: Dict[str, Tuple[List[str], List[List[Any]]]])
     return truncated
 
 
+def list_export_tables(db_path: str) -> List[Tuple[str, str, int]]:
+    """列出可导出的表 [(表名, 中文名, 行数)]，供界面勾选。
+
+    中文名只覆盖常见表，其余直接显示表名——不猜，避免猜错比不写更糟。
+    """
+    labels = {
+        'ecg_data': '心电', 'breath_data': '呼吸', 'triaxial_data': '三轴',
+        'temperature_data': '体温', 'bracelet_ppg_data': 'PPG', 'bracelet_accel_data': '腕部三轴',
+        'bracelet_gsr_data': '皮电', 'bracelet_skin_temp': '肤温', 'bracelet_battery': '电量',
+        'eye_data': '眼动（瞳孔）', 'yawn_events': '哈欠事件', 'time_sync': '时钟状态',
+        'latency_stats': '延时统计', 'camera_frames': '摄像头帧',
+    }
+    if not db_path or not os.path.exists(db_path):
+        return []
+    conn = sqlite3.connect('file:{}?mode=ro'.format(db_path.replace(os.sep, '/')), uri=True)
+    try:
+        result = []
+        for name in _table_names(conn):
+            try:
+                count = conn.execute('SELECT COUNT(*) FROM "{}"'.format(name)).fetchone()[0]
+            except sqlite3.Error:
+                continue
+            result.append((name, labels.get(name, name), int(count)))
+        return result
+    finally:
+        conn.close()
+
+
 def export_session(db_path: str, out_dir: str,
                    formats: Tuple[str, ...] = ('csv', 'xlsx'),
-                   progress=None) -> Dict[str, Any]:
+                   progress=None, include: Optional[List[str]] = None) -> Dict[str, Any]:
     """导出一次会话，返回报告（也写进 meta.json）。
 
     `progress(done, total, table)` 可选，界面用它显示进度。
@@ -196,6 +224,9 @@ def export_session(db_path: str, out_dir: str,
     }
     try:
         names = _table_names(conn)
+        if include is not None:
+            wanted = set(include)
+            names = [name for name in names if name in wanted]
         collected: Dict[str, Tuple[List[str], List[List[Any]]]] = {}
         for index, name in enumerate(names, start=1):
             if progress:

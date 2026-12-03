@@ -113,11 +113,22 @@ class Config:
     eye_idle_warn: float = 10.0         # 多久没数据就提示（秒）
     eye_debug: bool = False             # 打印每帧解析结果（联调用）
     eye_use_device_time: bool = False   # 写库时间轴：False=本机时间，True=设备时间
+    # 入库抽稀：设备 118 Hz 全存一天 4.8 GB，按 30 Hz 落库能压到 1/4；
+    # 界面仍按原始帧率刷新，只是写库频率降低。0 表示不抽稀（逐帧入库）
+    eye_store_hz: float = 30.0
+
+    # ---- 网络 ----
+    # 本机 IP：用于界面显示与「本机作为服务端」时的绑定（UDP 监听、转发源地址）。
+    # 0.0.0.0 表示不限网卡（默认）。眼动 TCP 是主动连出，不需要它。
+    local_ip: str = '0.0.0.0'
 
     # ---- 422 串口转发（协议 1.2a-8）----
     forward_enabled: bool = False
+    forward_link: str = 'serial'      # serial / udp / tcp
     forward_port: str = 'COM3'
     forward_baud: int = 115200
+    forward_host: str = '127.0.0.1'
+    forward_net_port: int = 9100
     forward_hz: float = 50.0
 
     # ---- 时钟 ----
@@ -203,9 +214,14 @@ class Config:
             eye_idle_warn=cp.getfloat('devices', 'eye_idle_warn', fallback=10.0),
             eye_debug=cp.getboolean('devices', 'eye_debug', fallback=False),
             eye_use_device_time=cp.getboolean('devices', 'eye_use_device_time', fallback=False),
+            eye_store_hz=cp.getfloat('devices', 'eye_store_hz', fallback=30.0),
 
+            local_ip=get('net', 'local_ip') or '0.0.0.0',
             forward_enabled=cp.getboolean('forward', 'enabled', fallback=False),
+            forward_link=(get('forward', 'link') or 'serial').strip().lower(),
             forward_port=get('forward', 'port') or 'COM3',
+            forward_host=get('forward', 'host') or '127.0.0.1',
+            forward_net_port=cp.getint('forward', 'net_port', fallback=9100),
             forward_baud=cp.getint('forward', 'baud', fallback=115200),
             forward_hz=cp.getfloat('forward', 'hz', fallback=50.0),
 

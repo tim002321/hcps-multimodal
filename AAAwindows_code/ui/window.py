@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import socket
 import time
 from collections import deque
 from datetime import datetime
@@ -19,10 +20,10 @@ import pyqtgraph as pg
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QImage, QPixmap
 from PyQt5.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFrame,
-                             QGridLayout, QHBoxLayout, QHeaderView, QLabel, QMainWindow,
-                             QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-                             QProgressBar, QScrollArea, QStackedWidget, QTabWidget,
-                             QTableWidget,
+                             QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                             QMainWindow, QListWidget, QListWidgetItem, QMessageBox,
+                             QPushButton, QProgressBar, QScrollArea, QSizePolicy, QSpinBox,
+                             QStackedWidget, QTabWidget, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
 
 from core.config import DATA_DIR, Config
@@ -117,6 +118,11 @@ class PrepPage(BasePage):
         self.clock_label = label('', 'CardHint')
         self.clock_label.setWordWrap(True)
         clock_row.addWidget(self.clock_label, 1)
+        self.service_button = QPushButton('启动时间服务')
+        self.service_button.setToolTip('调用 net start w32time（需要管理员权限）')
+        self.service_button.clicked.connect(self._start_clock_service)
+        self.service_button.setVisible(False)
+        clock_row.addWidget(self.service_button, 0)
         self.resync_button = QPushButton('立即校时')
         self.resync_button.setToolTip('调用 w32tm /resync 让系统时间立即同步一次'
                                       '（需要 Windows Time 服务在运行，通常要管理员权限）')
@@ -125,8 +131,16 @@ class PrepPage(BasePage):
         self.content.addLayout(clock_row)
         self._refresh_clock()
 
+        forward_row = QHBoxLayout()
+        forward_row.setSpacing(8)
         self.forward_label = label('', 'CardHint')
-        self.content.addWidget(self.forward_label)
+        self.forward_label.setWordWrap(True)
+        forward_row.addWidget(self.forward_label, 1)
+        self.forward_button = QPushButton('启用转发')
+        self.forward_button.setToolTip('按 config.ini [forward] 的链路与速率启动数据转发')
+        self.forward_button.clicked.connect(self._toggle_forward)
+        forward_row.addWidget(self.forward_button, 0)
+        self.content.addLayout(forward_row)
         self._refresh_forward()
 
         # 延时统计（协议 1.2a-9）：平台内部各段 p95，口径写在提示里
@@ -138,7 +152,10 @@ class PrepPage(BasePage):
         self.content.addWidget(self.latency_label)
         self._refresh_latency()
 
+        # 眼动仪只有在登录时勾选过才进流程（没选就不该在准备页占位、也不该去连）
         self.device_items = list(self.DEVICES)
+        if self._eye_selected():
+            self.device_items.append(('eye', '眼动仪', 'TCP 网络设备'))
 
         cards = QHBoxLayout()
         cards.setSpacing(8)
@@ -174,16 +191,143 @@ class PrepPage(BasePage):
         buttons.addStretch(1)
         self.content.addLayout(buttons)
 
+        # ---- 网络与眼动地址：开局就在这里配，不用等到采集页 ----
+        self.net_card = self._build_network_card()
+
         steps_card = Card('连接流程')
         self.step_labels: List[QLabel] = []
-        for text in ('① 扫描蓝牙广播', '② 连接心电贴', '③ 连接绿光手环',
-                     '④ 打开 USB 摄像头', '⑤ 设备就绪，可以开始采集'):
+        self.step_texts = self._step_texts()
+        # 两列排布：6 步排 3 行，页面高度省下一半，不用滚动就能看到全流程
+        steps_grid = QGridLayout()
+        steps_grid.setHorizontalSpacing(18)
+        steps_grid.setVerticalSpacing(2)
+        for index, text in enumerate(self.step_texts):
             line = QLabel('○  ' + text)
             line.setStyleSheet('padding: 3px 4px; color: #777777;')
-            steps_card.add(line)
+            steps_grid.addWidget(line, index // 2, index % 2)
             self.step_labels.append(line)
-        self.content.addWidget(steps_card)
+        steps_card.body.addLayout(steps_grid)
+
+        # 下半区左右并排：地址在左、流程在右，垂直方向省出一整块，小窗口也不用滚
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
+        bottom_row.addWidget(self.net_card, 5)
+        bottom_row.addWidget(steps_card, 4)
+        self.content.addLayout(bottom_row)
         self.content.addStretch(1)
+
+    # ------------------------------------------------------------- 构建辅助
+    def _eye_selected(self) -> bool:
+        """登录时勾了「眼动仪」才把它算进准备流程。"""
+        return bool(getattr(self.window_ref, '_eye_wanted', lambda: True)())
+
+    def _step_texts(self) -> List[str]:
+        texts = ['① 扫描蓝牙广播', '② 连接心电贴', '③ 连接绿光手环', '④ 打开 USB 摄像头']
+        if self._eye_selected():
+            texts += ['⑤ 连接眼动仪（TCP）', '⑥ 设备就绪，可以开始采集']
+        else:
+            texts.append('⑤ 设备就绪，可以开始采集')
+        return texts
+
+    @staticmethod
+    def _local_ips() -> List[str]:
+        """列出本机 IPv4 供选择：0.0.0.0（不限网卡）+ 各网卡地址。"""
+        ips = ['0.0.0.0']
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                if ip not in ips:
+                    ips.append(ip)
+        except OSError:
+            pass
+        try:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe.settimeout(0.3)
+            probe.connect(('223.5.5.5', 53))      # 只为拿到出口网卡地址，不发包
+            ip = probe.getsockname()[0]
+            if ip and ip not in ips and not ip.startswith('127.'):
+                ips.append(ip)
+            probe.close()
+        except OSError:
+            pass
+        return ips
+
+    def _build_network_card(self) -> Card:
+        """网络与眼动地址：开局就能配，不必等到采集页或改 config.ini。"""
+        cfg = self.window_ref.cfg
+        card = Card('网络与眼动地址', '本机 IP 在登录页修改；这里配眼动仪地址（数据收发的去处）')
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+
+        # 本机 IP 只显示（登录时改）；这里不再提供编辑入口，避免两个地方改同一块网卡
+        from core import netcfg
+
+        try:
+            current = netcfg.current_ip()
+        except Exception:                             # noqa: BLE001
+            current = ''
+        self.local_ip_value = QLineEdit(current or '未取到')
+        self.local_ip_value.setReadOnly(True)
+        self.local_ip_value.setFixedWidth(theme.scaled(170))
+        self.local_ip_value.setStyleSheet('background-color: #F0F0F0; color: #555555;')
+        self.local_ip_value.setToolTip('当前本机地址。要改请在启动时的「新建任务」页修改，'
+                                       '运行中不再提供改址入口。')
+
+        self.eye_host_edit = QLineEdit(getattr(cfg, 'eye_tcp_host', '192.168.2.98'))
+        self.eye_host_edit.setFixedWidth(theme.scaled(170))
+        self.eye_port_spin = QSpinBox()
+        self.eye_port_spin.setRange(1, 65535)
+        self.eye_port_spin.setValue(int(getattr(cfg, 'eye_tcp_port', 7901)))
+        self.eye_port_spin.setFixedWidth(theme.scaled(84))
+
+        grid.addWidget(label('本机 IP', 'CardHint'), 0, 0)
+        grid.addWidget(self.local_ip_value, 0, 1)
+        grid.addWidget(label('眼动仪', 'CardHint'), 1, 0)
+        grid.addWidget(self.eye_host_edit, 1, 1)
+        grid.addWidget(label('端口', 'CardHint'), 1, 2)
+        grid.addWidget(self.eye_port_spin, 1, 3)
+        grid.setColumnStretch(4, 1)
+        card.body.addLayout(grid)
+        # 这张卡按内容高度即可，别把下面的「连接流程」挤到需要滚动
+        card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+
+        row = QHBoxLayout()
+        self.net_apply_button = QPushButton('应用')
+        self.net_apply_button.setObjectName('Primary')
+        self.net_apply_button.setMinimumWidth(theme.scaled(88))
+        self.net_apply_button.clicked.connect(self._apply_network)
+        row.addWidget(self.net_apply_button)
+        self.net_hint = label('', 'CardHint')
+        self.net_hint.setWordWrap(True)
+        row.addWidget(self.net_hint, 1)
+        card.body.addLayout(row)
+        return card
+
+    def _apply_network(self) -> None:
+        """把本机 IP / 眼动仪 / 服务器地址写回 config.ini，并让眼动按新地址重连。"""
+        values = {
+            'eye_host': self.eye_host_edit.text().strip(),
+            'eye_port': int(self.eye_port_spin.value()),
+        }
+        if not values['eye_host']:
+            self.net_hint.setText('地址不能为空')
+            return
+        try:
+            errors = self.window_ref.apply_network(values)
+        except Exception as exc:                      # noqa: BLE001
+            self.net_hint.setText('保存失败：{}'.format(exc))
+            return
+        if errors:
+            self.net_hint.setText('；'.join(errors))
+            return
+        if self._eye_selected() and getattr(self.window_ref, 'eye_restart', None):
+            self.window_ref.eye_service = self.window_ref.eye_restart(
+                values['eye_host'], values['eye_port'])
+        from core import netcfg
+        self.local_ip_value.setText(netcfg.current_ip() or '未取到')
+        self.net_hint.setText('已保存：眼动 {}:{}'.format(
+            values['eye_host'], values['eye_port']))
 
     # ------------------------------------------------------------- 操作
     def _refresh_clock(self) -> None:
@@ -193,7 +337,11 @@ class PrepPage(BasePage):
         warn = float(getattr(self.window_ref.cfg, 'clock_warn_sec', 1.0) or 1.0)
         text, level = clock_sync.describe(info, warn)
         color = {'ok': theme.PALETTE['text_dim'], 'bad': theme.PALETTE['red'],
+                 'warn': theme.PALETTE['amber'],
                  'unknown': theme.PALETTE['text_faint']}.get(level, theme.PALETTE['text_dim'])
+        if hasattr(self, 'service_button'):
+            down = bool(info and info.get('service_down'))
+            self.service_button.setVisible(down)
         self.clock_label.setText(text)
         self.clock_label.setStyleSheet('color: {};'.format(color))
         self.clock_label.setToolTip(
@@ -203,10 +351,26 @@ class PrepPage(BasePage):
     def _refresh_forward(self) -> None:
         forwarder = getattr(self.window_ref, 'forwarder', None)
         if forwarder is None:
-            self.forward_label.setText('数据转发：未启用（config.ini [forward] enabled=false）')
+            cfg = getattr(self.window_ref, 'cfg', None)
+            target = '未配置'
+            if cfg is not None:
+                if getattr(cfg, 'forward_link', 'serial') == 'serial':
+                    target = '{} @ {}'.format(cfg.forward_port, cfg.forward_baud)
+                else:
+                    target = '{} {}:{}'.format(str(cfg.forward_link).upper(),
+                                               cfg.forward_host, cfg.forward_net_port)
+            self.forward_label.setText(
+                '数据转发：未启用（链路 {}，限速 {:g} 帧/秒），点右侧「启用转发」'.format(
+                    target, float(getattr(cfg, 'forward_hz', 50.0) or 50.0)))
             self.forward_label.setStyleSheet(
                 'color: {};'.format(theme.PALETTE['text_faint']))
+            if hasattr(self, 'forward_button'):
+                self.forward_button.setText('启用转发')
+                self.forward_button.setEnabled(
+                    bool(getattr(self.window_ref, 'forward_control', None)))
             return
+        if hasattr(self, 'forward_button'):
+            self.forward_button.setText('停用转发')
         stats = forwarder.stats()
         level = theme.PALETTE['text_dim'] if stats['connected'] else theme.PALETTE['amber']
         self.forward_label.setText(
@@ -214,6 +378,47 @@ class PrepPage(BasePage):
                 stats.get('target') or stats['port'], stats['sent'], stats['dropped'],
                 stats['errors'], stats['hz']))
         self.forward_label.setStyleSheet('color: {};'.format(level))
+
+    def _start_clock_service(self) -> None:
+        """启动 Windows Time 服务；没管理员权限时把原因说清楚。"""
+        from core import clock_sync
+
+        ok, detail = clock_sync.ensure_service()
+        if ok:
+            if self.window_ref is not None:
+                self.window_ref.clock_info = clock_sync.probe()
+            self._refresh_clock()
+            QMessageBox.information(self, '时间服务', detail)
+        else:
+            QMessageBox.warning(self, '启动失败', detail)
+
+    def _toggle_forward(self) -> None:
+        """启用/停用数据转发，并把选择写回 config.ini（下次启动沿用）。"""
+        from core.config import CONFIG_PATH
+        from ui.network import update_ini_values
+
+        if self.window_ref.forwarder is None:
+            start = self.window_ref.forward_control.get('start')
+            if start is None:
+                QMessageBox.information(self, '转发不可用', '当前环境没有转发控制（离线/测试模式）。')
+                return
+            try:
+                self.window_ref.forwarder = start()
+            except Exception as exc:                   # noqa: BLE001
+                QMessageBox.warning(self, '启动转发失败', str(exc))
+                return
+            update_ini_values(CONFIG_PATH, {('forward', 'enabled'): 'true'})
+        else:
+            stop = self.window_ref.forward_control.get('stop')
+            if stop is not None:
+                stop()
+            self.window_ref.forwarder = None
+            update_ini_values(CONFIG_PATH, {('forward', 'enabled'): 'false'})
+        # 眼动接收器也持有一份转发引用，一起换掉，否则瞳孔不再往链路上送
+        eye = getattr(self.window_ref, 'eye_service', None)
+        if eye is not None:
+            eye.forwarder = self.window_ref.forwarder
+        self._refresh_forward()
 
     def _resync_clock(self) -> None:
         """手动校时：失败要把原因原样告诉用户（服务没开 / 没权限是两个最常见原因）。"""
@@ -332,6 +537,7 @@ class PrepPage(BasePage):
         # 连接流程逐条打勾：顺序固定为 扫描 → 心电 → 手环 → 摄像头 → 就绪
         ecg, bracelet = status.get('ecg', 'idle'), status.get('bracelet', 'idle')
         camera = status.get('camera', 'idle')
+        eye_state = status.get('eye', 'idle')
         step_states = [
             'done' if ecg in ('connecting', 'connected') or bracelet in ('connecting', 'connected')
             else ('run' if 'scanning' in (ecg, bracelet) else 'wait'),
@@ -339,14 +545,15 @@ class PrepPage(BasePage):
             'done' if bracelet == 'connected' else
             ('run' if bracelet in ('scanning', 'connecting') else 'wait'),
             'done' if camera == 'connected' else ('run' if camera == 'connecting' else 'wait'),
-            'done' if ready else 'wait',
         ]
+        if self._eye_selected():
+            step_states.append('done' if eye_state == 'connected'
+                               else ('run' if eye_state in ('connecting', 'listening') else 'wait'))
+        step_states.append('done' if ready else 'wait')
 
         marks = {'done': ('√', theme.PALETTE['green']), 'run': ('→', theme.PALETTE['amber']),
                  'wait': ('○', '#777777')}
-        base = ('① 扫描蓝牙广播', '② 连接心电贴', '③ 连接绿光手环',
-                '④ 打开 USB 摄像头', '⑤ 设备就绪，可以开始采集')
-        for label_widget, text, state in zip(self.step_labels, base, step_states):
+        for label_widget, text, state in zip(self.step_labels, self.step_texts, step_states):
             mark, color = marks[state]
             label_widget.setText('{}  {}'.format(mark, text))
             label_widget.setStyleSheet('padding: 3px 4px; color: {}; font-weight: {};'
@@ -1844,7 +2051,8 @@ class MonitorWindow(QMainWindow):
     def __init__(self, buffers: LiveBuffers, session_info: Optional[Dict[str, Any]] = None,
                  writer=None, status: Optional[DeviceStatus] = None,
                  ble_start=None, ble_stop=None, eye_service=None, config=None,
-                 eye_restart=None, clock_info=None, forwarder=None):
+                 eye_restart=None, clock_info=None, forwarder=None,
+                 forward_control=None):
         super().__init__()
         self.buffers = buffers
         self.session_info = session_info or {}
@@ -1865,6 +2073,8 @@ class MonitorWindow(QMainWindow):
         self.clock_info = clock_info
         # 422 串口转发线程（devices.serial_forward.SerialForwarder），没启用时为 None
         self.forwarder = forwarder
+        # 启停转载的闭包（run_monitor 提供）；没有它说明是测试/离线环境
+        self.forward_control = forward_control or {}
         self._clock_logged = False
         # 打哈欠检测：配置 + 后台线程 + 状态快照（线程写、界面读）
         self.cfg = config
@@ -2085,8 +2295,6 @@ class MonitorWindow(QMainWindow):
         parts = [info.get('db_path', '')]
         if info.get('subject'):
             parts.append('被试 ' + info['subject'])
-        if info.get('server'):
-            parts.append('总线 ' + info['server'])
         text = '  |  '.join(p for p in parts if p)
         self.status_right.setText(text)
         self.status_right.setToolTip(text)
@@ -2110,7 +2318,7 @@ class MonitorWindow(QMainWindow):
     def apply_network(self, values: Dict[str, Any]) -> List[str]:
         """保存眼动仪与服务器地址：写回 config.ini → 刷状态栏 → 眼动仪重连。
 
-        `values` = {eye_host, eye_port, server_host, server_port}。
+        `values` = {eye_host, eye_port}（server_host/port 可选，旧调用方兼容）。
         返回写盘失败信息（空列表表示全部成功）。入口在「眼动仪」页的地址表单里。
         """
         from ui.network import save_network, with_network
@@ -2118,9 +2326,10 @@ class MonitorWindow(QMainWindow):
         errors = save_network(values)
         # Config 是 frozen dataclass：换新对象，页面读 window.cfg 的地方跟着变
         self.cfg = with_network(self.cfg, values)
-        self.session_info['server'] = '{}:{}'.format(values['server_host'],
-                                                    values['server_port'])
-        self._refresh_session_info()
+        if values.get('server_host'):
+            self.session_info['server'] = '{}:{}'.format(values['server_host'],
+                                                        values['server_port'])
+            self._refresh_session_info()
         if self.eye_restart is not None:
             self.eye_service = self.eye_restart(values['eye_host'], values['eye_port'])
         return errors
@@ -2427,8 +2636,15 @@ class MonitorWindow(QMainWindow):
         return False
 
     # ------------------------------------------------------------- 设备准备
+    def _eye_wanted(self) -> bool:
+        """登录时是否勾选了眼动仪（没传设备列表按全选处理）。"""
+        devices = (self.session_info or {}).get('devices')
+        if not devices:
+            return True
+        return 'eye' in tuple(devices)
+
     def connect_devices(self) -> None:
-        """一键连接：启动 BLE 扫描/连接 + 打开摄像头。"""
+        """一键连接：启动 BLE 扫描/连接 + 打开摄像头 + 眼动仪（勾了才连）。"""
         self.begin_acquisition()
         self._log_clock_once()
         self.status.set('camera', 'connecting', '', '正在打开摄像头…')
@@ -2445,6 +2661,15 @@ class MonitorWindow(QMainWindow):
                 self.start_camera(self._camera_start_config())
             except Exception as exc:                  # noqa: BLE001
                 self.status.set('camera', 'error', '', str(exc))
+
+        # 眼动仪：勾了才连；地址取准备页/配置里的值
+        if self._eye_wanted() and self.eye_restart is not None:
+            cfg = self.cfg
+            self.status.set('eye', 'connecting', '', '正在连接眼动仪…')
+            try:
+                self.eye_service = self.eye_restart(cfg.eye_tcp_host, cfg.eye_tcp_port)
+            except Exception as exc:                  # noqa: BLE001
+                self.status.set('eye', 'error', '', str(exc))
 
     # ------------------------------------------------------------- 采集阶段
     def prompt_switch_session(self) -> None:
@@ -2642,6 +2867,12 @@ class MonitorWindow(QMainWindow):
     def disconnect_devices(self) -> None:
         """断开所有设备并复位状态。"""
         self.stop_camera()
+        if self.eye_service is not None:
+            try:
+                self.eye_service.stop()
+            except Exception:                          # noqa: BLE001
+                pass
+            self.eye_service = None
         if self.ble_stop is not None:
             try:
                 self.ble_stop()

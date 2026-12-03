@@ -185,7 +185,10 @@ class SensorDB:
 
     def insert(self, table, value, ts=None):
         """写入单条记录。value 为标量或 dict/list。"""
+        from core.latency import LATENCY
+
         ts = ts or now_str()
+        started = time.monotonic()
         conn = self._connect()               # 第一次写入才真正建库
         self._ensure_table(conn, table)
         conn.execute(
@@ -194,6 +197,7 @@ class SensorDB:
         )
         self._pending_rows += 1
         self._maybe_commit()
+        LATENCY.mark('db_write', (time.monotonic() - started) * 1000.0)
 
     def insert_many(self, table, values, ts=None):
         """批量写入。values 为标量/dict 列表，共享同一时间戳。"""
@@ -321,7 +325,7 @@ class DataRecorder:
         self.storage.insert(EYE_TABLE, row, ts)
         return True
 
-    def record_eye_tcp(self, row, ts=None):
+    def record_eye_tcp(self, row, ts=None, enqueued_at=None):
         """写入一帧 TCP 眼动数据（`devices.eye_tcp_receiver.frame_of()` 的产物）。
 
         与 UDP 路线共用 `eye_data` 表、共用同一套键名（left_pupil / right_pupil /
@@ -331,6 +335,10 @@ class DataRecorder:
         if not row:
             return False
         self.storage.insert(EYE_TABLE, dict(row), ts or now_str())
+        if enqueued_at is not None:
+            # 从收到字节到落库完成（解析 + 排队 + 写库），协议 1.2a-9 的「眼动链路」
+            from core.latency import LATENCY
+            LATENCY.mark('eye_pipe', (time.monotonic() - enqueued_at) * 1000.0)
         return True
 
     # ------------------------------------------------------------------

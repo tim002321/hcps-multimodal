@@ -95,6 +95,8 @@ exe = EXE(
     strip=False,
     # UPX 压缩 torch / CUDA 的 DLL 极易导致加载失败（解压到内存时签名/对齐出问题）
     upx=False,
+    # 以管理员身份启动：改本机 IP（netsh）、启动 Windows 时间服务都需要提权
+    uac_admin=True,
     # 无控制台窗口；stdout/stderr 由 run_monitor._setup_frozen_stdio() 接到 logs/app.log
     console=False,
     disable_windowed_traceback=False,      # 崩溃时弹窗显示 traceback，便于现场反馈

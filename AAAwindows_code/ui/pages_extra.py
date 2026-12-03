@@ -120,49 +120,15 @@ class EyePage(BasePage):
             self.pupil_tiles[key] = tile
         self.content.addLayout(pupil_row)
 
-        # ---- 地址就在这一页改，不用退程序、也不用去翻 config.ini ----
-        addr_card = Card('地址', '改完点「应用」：眼动仪会断开重连，服务器地址即时生效')
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(6)
-
-        self.eye_host_edit = QLineEdit(getattr(cfg, 'eye_tcp_host', '192.168.2.98'))
-        self.eye_host_edit.setPlaceholderText('例：192.168.2.98')
-        self.eye_host_edit.setMaximumWidth(theme.scaled(220))
-        self.eye_port_edit = QSpinBox()
-        self.eye_port_edit.setRange(1, 65535)
-        self.eye_port_edit.setValue(int(getattr(cfg, 'eye_tcp_port', 7901)))
-        self.eye_port_edit.setMaximumWidth(96)
-
-        self.server_host_edit = QLineEdit(getattr(cfg, 'server_host', '127.0.0.1'))
-        self.server_host_edit.setPlaceholderText('例：192.168.2.10')
-        self.server_host_edit.setMaximumWidth(theme.scaled(220))
-        self.server_port_edit = QSpinBox()
-        self.server_port_edit.setRange(1, 65535)
-        self.server_port_edit.setValue(int(getattr(cfg, 'server_port', 9000)))
-        self.server_port_edit.setMaximumWidth(96)
-
-        grid.addWidget(label('眼动仪', 'CardHint'), 0, 0)
-        grid.addWidget(self.eye_host_edit, 0, 1)
-        grid.addWidget(label('端口', 'CardHint'), 0, 2)
-        grid.addWidget(self.eye_port_edit, 0, 3)
-        grid.addWidget(label('服务器', 'CardHint'), 1, 0)
-        grid.addWidget(self.server_host_edit, 1, 1)
-        grid.addWidget(label('端口', 'CardHint'), 1, 2)
-        grid.addWidget(self.server_port_edit, 1, 3)
-        grid.setColumnStretch(4, 1)          # 右侧留白吸收多余宽度，输入框不被拉满
-        addr_card.body.addLayout(grid)
-
-        action_row = QHBoxLayout()
-        self.apply_button = QPushButton('应用')
-        self.apply_button.setObjectName('Primary')
-        self.apply_button.setMinimumWidth(88)
-        self.apply_button.clicked.connect(self.apply_address)
-        action_row.addWidget(self.apply_button)
-        self.addr_hint = label('', 'CardHint')
-        action_row.addWidget(self.addr_hint, 1)
-        addr_card.body.addLayout(action_row)
-        self.content.addWidget(addr_card)
+        # 地址统一在「设备准备」页配置（开局第一步），这里只做跳转，避免两处编辑状态打架
+        link_row = QHBoxLayout()
+        self.addr_note = label('眼动仪地址在「设备准备」页配置', 'CardHint')
+        link_row.addWidget(self.addr_note, 1)
+        go_button = QPushButton('去设备准备页')
+        go_button.setToolTip('第 1 步「设备准备」的网络与眼动地址卡片')
+        go_button.clicked.connect(lambda: self.window_ref.switch_page(0))
+        link_row.addWidget(go_button, 0)
+        self.content.addLayout(link_row)
 
         self.show_diag = QCheckBox('显示连接诊断（收包 / 解析 / 字段表）')
         self.show_diag.setChecked(False)
@@ -305,35 +271,6 @@ class EyePage(BasePage):
         for key, cell in self._value_cells.items():
             cell.setText(self._fmt_value(key, getattr(frame, key)))
         self._aoi_cell.setText('/'.join(frame.aois) if frame.aois else '（空）')
-
-    def apply_address(self) -> None:
-        """页内改地址：校验 → 写回 config.ini → 眼动仪按新地址重连。
-
-        这里只管取值与提示，真正写盘和重连在 `MonitorWindow.apply_network()`，
-        因为重连要动 `run_monitor` 建的那个接收线程，页面拿不到它。
-        """
-        values = {
-            'eye_host': self.eye_host_edit.text().strip(),
-            'eye_port': int(self.eye_port_edit.value()),
-            'server_host': self.server_host_edit.text().strip(),
-            'server_port': int(self.server_port_edit.value()),
-        }
-        if not values['eye_host'] or not values['server_host']:
-            self.addr_hint.setText('地址不能为空')
-            return
-        if any(ch.isspace() for ch in values['eye_host'] + values['server_host']):
-            self.addr_hint.setText('地址里不能有空格')
-            return
-        try:
-            errors = self.window_ref.apply_network(values)
-        except Exception as exc:                          # noqa: BLE001
-            self.addr_hint.setText('保存失败：{}'.format(exc))
-            return
-        if errors:
-            self.addr_hint.setText('；'.join(errors))
-            return
-        self.addr_label.setText('TCP {}:{}'.format(values['eye_host'], values['eye_port']))
-        self.addr_hint.setText('已保存，眼动仪正在重连…')
 
     def _toggle_diag(self, _state: int = 0) -> None:
         self.diag_box.setVisible(self.show_diag.isChecked())
