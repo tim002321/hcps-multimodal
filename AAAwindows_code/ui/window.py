@@ -131,26 +131,6 @@ class PrepPage(BasePage):
         self.content.addLayout(clock_row)
         self._refresh_clock()
 
-        forward_row = QHBoxLayout()
-        forward_row.setSpacing(8)
-        self.forward_label = label('', 'CardHint')
-        self.forward_label.setWordWrap(True)
-        forward_row.addWidget(self.forward_label, 1)
-        self.forward_button = QPushButton('启用转发')
-        self.forward_button.setToolTip('按 config.ini [forward] 的链路与速率启动数据转发')
-        self.forward_button.clicked.connect(self._toggle_forward)
-        forward_row.addWidget(self.forward_button, 0)
-        self.content.addLayout(forward_row)
-        self._refresh_forward()
-
-        # 延时统计（协议 1.2a-9）：平台内部各段 p95，口径写在提示里
-        self.latency_label = label('', 'CardHint')
-        self.latency_label.setWordWrap(True)
-        self.latency_label.setToolTip(
-            '平台内部延时：采集回调入队 → 写库线程执行 → 落库，以及转发投递 → 链路写出。\n'
-            '不含设备采集、无线传输与机载记录系统的处理时间。')
-        self.content.addWidget(self.latency_label)
-        self._refresh_latency()
 
         # 眼动仪只有在登录时勾选过才进流程（没选就不该在准备页占位、也不该去连）
         self.device_items = list(self.DEVICES)
@@ -192,7 +172,7 @@ class PrepPage(BasePage):
         self.content.addLayout(buttons)
 
         # ---- 网络与眼动地址：开局就在这里配，不用等到采集页 ----
-        self.net_card = self._build_network_card()
+        self.net_card = self._build_network_card() if self._eye_selected() else None
 
         steps_card = Card('连接流程')
         self.step_labels: List[QLabel] = []
@@ -211,7 +191,8 @@ class PrepPage(BasePage):
         # 下半区左右并排：地址在左、流程在右，垂直方向省出一整块，小窗口也不用滚
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(8)
-        bottom_row.addWidget(self.net_card, 5)
+        if self.net_card is not None:
+            bottom_row.addWidget(self.net_card, 5)
         bottom_row.addWidget(steps_card, 4)
         self.content.addLayout(bottom_row)
         self.content.addStretch(1)
@@ -255,12 +236,11 @@ class PrepPage(BasePage):
     def _build_network_card(self) -> Card:
         """网络与眼动地址：开局就能配，不必等到采集页或改 config.ini。"""
         cfg = self.window_ref.cfg
-        card = Card('网络与眼动地址', '本机 IP 在登录页修改；这里配眼动仪地址（数据收发的去处）')
+        card = Card('眼动地址')
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
         grid.setVerticalSpacing(6)
 
-        # 本机 IP 只显示（登录时改）；这里不再提供编辑入口，避免两个地方改同一块网卡
         from core import netcfg
 
         try:
@@ -268,11 +248,9 @@ class PrepPage(BasePage):
         except Exception:                             # noqa: BLE001
             current = ''
         self.local_ip_value = QLineEdit(current or '未取到')
-        self.local_ip_value.setReadOnly(True)
+        self.local_ip_value.setReadOnly(True)         # 只让看，不让改（改在登录页）
         self.local_ip_value.setFixedWidth(theme.scaled(170))
         self.local_ip_value.setStyleSheet('background-color: #F0F0F0; color: #555555;')
-        self.local_ip_value.setToolTip('当前本机地址。要改请在启动时的「新建任务」页修改，'
-                                       '运行中不再提供改址入口。')
 
         self.eye_host_edit = QLineEdit(getattr(cfg, 'eye_tcp_host', '192.168.2.98'))
         self.eye_host_edit.setFixedWidth(theme.scaled(170))
@@ -324,8 +302,6 @@ class PrepPage(BasePage):
         if self._eye_selected() and getattr(self.window_ref, 'eye_restart', None):
             self.window_ref.eye_service = self.window_ref.eye_restart(
                 values['eye_host'], values['eye_port'])
-        from core import netcfg
-        self.local_ip_value.setText(netcfg.current_ip() or '未取到')
         self.net_hint.setText('已保存：眼动 {}:{}'.format(
             values['eye_host'], values['eye_port']))
 
@@ -348,37 +324,6 @@ class PrepPage(BasePage):
             '偏差取自系统时间服务（w32tm /query /status 的「相位偏移」）。\n'
             '超过 config.ini [time] offset_warn_sec 就标红。')
 
-    def _refresh_forward(self) -> None:
-        forwarder = getattr(self.window_ref, 'forwarder', None)
-        if forwarder is None:
-            cfg = getattr(self.window_ref, 'cfg', None)
-            target = '未配置'
-            if cfg is not None:
-                if getattr(cfg, 'forward_link', 'serial') == 'serial':
-                    target = '{} @ {}'.format(cfg.forward_port, cfg.forward_baud)
-                else:
-                    target = '{} {}:{}'.format(str(cfg.forward_link).upper(),
-                                               cfg.forward_host, cfg.forward_net_port)
-            self.forward_label.setText(
-                '数据转发：未启用（链路 {}，限速 {:g} 帧/秒），点右侧「启用转发」'.format(
-                    target, float(getattr(cfg, 'forward_hz', 50.0) or 50.0)))
-            self.forward_label.setStyleSheet(
-                'color: {};'.format(theme.PALETTE['text_faint']))
-            if hasattr(self, 'forward_button'):
-                self.forward_button.setText('启用转发')
-                self.forward_button.setEnabled(
-                    bool(getattr(self.window_ref, 'forward_control', None)))
-            return
-        if hasattr(self, 'forward_button'):
-            self.forward_button.setText('停用转发')
-        stats = forwarder.stats()
-        level = theme.PALETTE['text_dim'] if stats['connected'] else theme.PALETTE['amber']
-        self.forward_label.setText(
-            '数据转发：{} 已发 {} 帧 / 丢 {} / 错 {}（限速 {:g} 帧/秒）'.format(
-                stats.get('target') or stats['port'], stats['sent'], stats['dropped'],
-                stats['errors'], stats['hz']))
-        self.forward_label.setStyleSheet('color: {};'.format(level))
-
     def _start_clock_service(self) -> None:
         """启动 Windows Time 服务；没管理员权限时把原因说清楚。"""
         from core import clock_sync
@@ -391,34 +336,6 @@ class PrepPage(BasePage):
             QMessageBox.information(self, '时间服务', detail)
         else:
             QMessageBox.warning(self, '启动失败', detail)
-
-    def _toggle_forward(self) -> None:
-        """启用/停用数据转发，并把选择写回 config.ini（下次启动沿用）。"""
-        from core.config import CONFIG_PATH
-        from ui.network import update_ini_values
-
-        if self.window_ref.forwarder is None:
-            start = self.window_ref.forward_control.get('start')
-            if start is None:
-                QMessageBox.information(self, '转发不可用', '当前环境没有转发控制（离线/测试模式）。')
-                return
-            try:
-                self.window_ref.forwarder = start()
-            except Exception as exc:                   # noqa: BLE001
-                QMessageBox.warning(self, '启动转发失败', str(exc))
-                return
-            update_ini_values(CONFIG_PATH, {('forward', 'enabled'): 'true'})
-        else:
-            stop = self.window_ref.forward_control.get('stop')
-            if stop is not None:
-                stop()
-            self.window_ref.forwarder = None
-            update_ini_values(CONFIG_PATH, {('forward', 'enabled'): 'false'})
-        # 眼动接收器也持有一份转发引用，一起换掉，否则瞳孔不再往链路上送
-        eye = getattr(self.window_ref, 'eye_service', None)
-        if eye is not None:
-            eye.forwarder = self.window_ref.forwarder
-        self._refresh_forward()
 
     def _resync_clock(self) -> None:
         """手动校时：失败要把原因原样告诉用户（服务没开 / 没权限是两个最常见原因）。"""
@@ -437,26 +354,20 @@ class PrepPage(BasePage):
         self._refresh_clock()
         if ok:
             QMessageBox.information(self, '校时完成', detail)
+            # /nowait 只是下发命令，等几秒再读一次偏差，否则界面数字不会变
+            from PyQt5.QtCore import QTimer
+            QTimer.singleShot(3000, self._refresh_clock_after_sync)
         else:
             QMessageBox.warning(self, '校时失败', detail)
 
-    def _refresh_latency(self) -> None:
-        from core import latency
-
-        summary = latency.LATENCY.summary()
-        text = latency.describe(summary)
-        worst = latency.LATENCY.worst_p95()
-        color = theme.PALETTE['text_dim']
-        if worst is not None and worst >= 50.0:
-            color = theme.PALETTE['red']
-        self.latency_label.setText(text)
-        self.latency_label.setStyleSheet('color: {};'.format(color))
+    def _refresh_clock_after_sync(self) -> None:
+        from core import clock_sync
+        if self.window_ref is not None:
+            self.window_ref.clock_info = clock_sync.probe()
+        self._refresh_clock()
 
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
-        if hasattr(self, 'forward_label'):
-            self._refresh_forward()
-        if hasattr(self, 'latency_label'):
-            self._refresh_latency()
+        return
 
     def _connect(self) -> None:
         try:

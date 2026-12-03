@@ -29,7 +29,9 @@ _SYNC_RE = re.compile(r'^\s*(?:上次成功同步时间|Last Successful Sync Tim
 def _run_w32tm() -> tuple[str, str]:
     """跑一次 w32tm，返回 (输出文本, 错误说明)。中文系统输出是 GBK，按 OEM 解码。"""
     try:
-        completed = subprocess.run(['w32tm', '/query', '/status'],
+        # 必须带 /verbose：本机实测，不带时输出里没有「相位偏移」这一行，
+        # 界面就只能显示"未给偏差"。
+        completed = subprocess.run(['w32tm', '/query', '/status', '/verbose'],
                                    capture_output=True, timeout=6)
     except FileNotFoundError:
         return '', 'w32tm 不可用（系统未安装时间服务组件）'
@@ -128,14 +130,16 @@ def describe(info: Optional[Dict[str, Any]], warn_sec: float = 1.0) -> tuple[str
     return '本机时钟：{}，偏差 {:+.0f} ms'.format(source, millis), level
 
 
-def resync(timeout: float = 15.0) -> tuple[bool, str]:
+def resync(timeout: float = 10.0) -> tuple[bool, str]:
     """让系统立刻同步一次时钟（w32tm /resync）。
 
     需要 Windows Time 服务在运行，且通常要管理员权限；失败时把原因原样带回去，
     不要吞掉——现场最常见的就是"服务没开"和"没有权限"两种。
     """
     try:
-        completed = subprocess.run(['w32tm', '/resync'], capture_output=True,
+        # 用 /nowait：同步本身可能要等几十秒，界面不能卡在那里。
+        # 实测不带 /nowait 时在"取不到样本"的机器上会挂满超时才返回。
+        completed = subprocess.run(['w32tm', '/resync', '/nowait'], capture_output=True,
                                    timeout=timeout)
     except FileNotFoundError:
         return False, 'w32tm 不可用'
@@ -150,9 +154,25 @@ def resync(timeout: float = 15.0) -> tuple[bool, str]:
         except UnicodeDecodeError:
             continue
     text = text or raw.decode('utf-8', 'replace').strip()
-    ok = completed.returncode == 0 and ('成功' in text or 'successful' in text.lower())
+
+    # 关键：w32tm /resync 在"没有可用时间数据"时**返回码仍是 0**，
+    # 只看返回码会误报成功，所以必须先识别这类文本。
+    lowered = text.lower()
+    if '没有可用的时间数据' in text or 'no time data' in lowered:
+        return False, ('时间服务没有拿到可用的时间样本（返回码 0，但未完成同步）。\n\n'
+                       '可以先在命令行执行：\n'
+                       '    w32tm /stripchart /computer:time.windows.com /samples:3\n'
+                       '能出数字说明 123/UDP 是通的，多半是服务还没完成首次同步，等 1~2 分钟再点；\n'
+                       '一直不行就换时间源（管理员）：\n'
+                       '    w32tm /config /manualpeerlist:"ntp.aliyun.com" /syncfromflags:manual /update\n'
+                       '    net stop w32time && net start w32time')
+    if '拒绝访问' in text or 'access is denied' in lowered:
+        return False, '权限不足：请用管理员身份运行后再校时'
+
+    ok = completed.returncode == 0 and ('成功' in text or 'successful' in lowered)
     if ok:
-        return True, text or '校时成功'
+        return True, (text + '\n\n同步在后台进行，几秒后偏差会自动刷新；'
+                      '若偏差没有变化，多半是时间源暂时没有可用样本。').strip()
     return False, text or '校时失败（返回码 {}）'.format(completed.returncode)
 
 

@@ -212,6 +212,21 @@ epoch 毫秒低 32 位 / 载荷长度 / 通道化 float32 载荷 / CRC16-CCITT�
 核心回归 acceptance 19 / network 20 / eye_page 9 / export 21 / switch_session 15 /
 clock 15 / forward_link 13 / eye_tcp 17 / empty_db 27 全通过。
 
+### 设备准备页收敛：眼动卡按需出现、本机 IP 只读；修校时一直失败
+
+| 改动 | 说明 |
+|---|---|
+| 眼动地址卡 | 未勾选眼动时**整卡不出现**；勾选后出现，标题「眼动地址」，含本机 IP（灰色只读）与眼动仪地址+端口，去掉灰色副标题 |
+| 数据转发行 / 延时统计行 | 从准备页移除（后台能力保留：`[forward] enabled=true` 仍起线程，延时仍每 30 秒写 `latency_stats`） |
+| 校时 | 根因两条：① `w32tm /query /status` 不带 `/verbose` 时没有「相位偏移」行，界面只能显示"未给偏差"；② `w32tm /resync` 在"没有可用时间数据"时**返回码仍为 0**，且不带 `/nowait` 会阻塞到超时。改为读 `/verbose`、调用 `/resync /nowait`（实测 0.0 秒返回），成功后 3 秒自动刷新偏差，失败时给出换源与排查命令 |
+
+**现场诊断记录（本机）**：源 `time.windows.com,0x9`、Leap 指示符 3（未同步）、
+上次成功同步 15:38:16、上次同步错误 1（没有可用的时间数据）；
+`stripchart` 实测偏差 -33 ms，说明 123/UDP 可达，问题在服务侧未完成有效同步。
+
+**验证**：`test_local_ip` 24/24（新增"本机 IP 只读""未勾选不出现卡片"）、
+`test_clock_sync` 15/15；实机截图确认时钟行显示「time.windows.com,0x9，偏差 -34 ms」。
+
 ---
 
 ## 2026-11-21

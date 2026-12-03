@@ -96,26 +96,42 @@ def test_confirm_flow():
         QtWidgets.QMessageBox.information = original_info
 
 
-def test_prep_readonly():
-    print('\n[4] 设备准备页：本机 IP 只读')
+def test_prep_eye_card():
+    print('\n[4] 设备准备页：眼动卡只在该勾选时出现')
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])  # noqa: F841
     from core.config import Config
     from ui.buffers import LiveBuffers
     from ui.window import MonitorWindow
-    window = MonitorWindow(LiveBuffers(), session_info={'db_path': 'X:/d.db'},
-                           config=Config())
-    page = window.pages[0]
-    check('控件只读', page.local_ip_value.isReadOnly())
-    check('显示当前地址', page.local_ip_value.text() == (netcfg.current_ip() or '未取到'),
+
+    with_eye = MonitorWindow(LiveBuffers(),
+                             session_info={'db_path': 'X:/d.db',
+                                           'devices': ('ecg', 'eye')},
+                             config=Config())
+    page = with_eye.pages[0]
+    check('勾了眼动 → 出现眼动地址卡', page.net_card is not None)
+    check('卡片含眼动仪地址', hasattr(page, 'eye_host_edit'))
+    check('本机 IP 是只读显示', page.local_ip_value.isReadOnly()
+          and page.local_ip_value.text() == (netcfg.current_ip() or '未取到'),
           page.local_ip_value.text())
-    window.close()
+    check('流程含连接眼动仪', any('眼动仪' in text for text in page.step_texts),
+          str(page.step_texts))
+    with_eye.close()
+
+    without = MonitorWindow(LiveBuffers(),
+                            session_info={'db_path': 'X:/d.db',
+                                          'devices': ('ecg', 'camera')},
+                            config=Config())
+    page = without.pages[0]
+    check('没勾眼动 → 不出现眼动地址卡', page.net_card is None)
+    check('没勾眼动 → 流程 5 步', len(page.step_labels) == 5, str(len(page.step_labels)))
+    without.close()
 
 
 if __name__ == '__main__':
     test_validate()
     test_plan()
     test_confirm_flow()
-    test_prep_readonly()
+    test_prep_eye_card()
     total = len(PASSED) + len(FAILED)
     print('\n{} / {} 通过'.format(len(PASSED), total))
     raise SystemExit(0 if not FAILED else 1)
