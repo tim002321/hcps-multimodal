@@ -66,7 +66,9 @@ def texts(page):
 
 def main() -> int:
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])   # noqa: F841
-    window = MonitorWindow(LiveBuffers(), session_info={'db_path': 'X:/demo.db'},
+    window = MonitorWindow(LiveBuffers(),
+                           session_info={'db_path': 'X:/demo.db',
+                                         'devices': ('ecg', 'bracelet', 'camera', 'eye')},
                            config=Config())
     page = [p for p in window.pages if type(p).__name__ == 'EyePage'][0]
 

@@ -58,9 +58,8 @@ PAGE_SPECS = [
     ('bracelet',  '手环',       '采集',     'BraceletPage',  'bracelet'),
     ('camera',    '摄像头',     '采集',     'CameraPage',    'camera'),
     ('emg',       '表面肌电',   '采集',     'EmgPage',       'emg'),
-    # 眼动仪页不跟设备勾选走：接收线程由 config 的 eye_enabled 独立控制，
-    # 页面上只显示一个瞳孔直径（未启用时给开启提示），所以常驻注册。
-    ('eye',       '眼动仪',     '采集',     'EyePage',       None),
+    # 眼动仪页跟随登录勾选：没勾就不出现在导航里（勾了才连接、才有页面）
+    ('eye',       '眼动仪',     '采集',     'EyePage',       'eye'),
     ('status',    '回放与选段', '回放',     'StatusPage',    None),
     ('playback',  '回放观看',   '回放',     'PlaybackPage',  None),
     ('recognize', '实时结果',   '状态识别', 'RecognizePage', None),
@@ -112,27 +111,6 @@ class PrepPage(BasePage):
         banner_row.addWidget(self.overall_pill, 0)
         self.content.addLayout(banner_row)
 
-        # 本机时钟一行：协议 1.2a-6 要的可核查口径，偏差超阈值标红
-        clock_row = QHBoxLayout()
-        clock_row.setSpacing(8)
-        self.clock_label = label('', 'CardHint')
-        self.clock_label.setWordWrap(True)
-        clock_row.addWidget(self.clock_label, 1)
-        self.service_button = QPushButton('启动时间服务')
-        self.service_button.setToolTip('调用 net start w32time（需要管理员权限）')
-        self.service_button.clicked.connect(self._start_clock_service)
-        self.service_button.setVisible(False)
-        clock_row.addWidget(self.service_button, 0)
-        self.resync_button = QPushButton('立即校时')
-        self.resync_button.setToolTip('调用 w32tm /resync 让系统时间立即同步一次'
-                                      '（需要 Windows Time 服务在运行，通常要管理员权限）')
-        self.resync_button.clicked.connect(self._resync_clock)
-        clock_row.addWidget(self.resync_button, 0)
-        self.content.addLayout(clock_row)
-        self._refresh_clock()
-
-
-        # 眼动仪只有在登录时勾选过才进流程（没选就不该在准备页占位、也不该去连）
         self.device_items = list(self.DEVICES)
         if self._eye_selected():
             self.device_items.append(('eye', '眼动仪', 'TCP 网络设备'))
@@ -306,66 +284,6 @@ class PrepPage(BasePage):
             values['eye_host'], values['eye_port']))
 
     # ------------------------------------------------------------- 操作
-    def _refresh_clock(self) -> None:
-        from core import clock_sync
-
-        info = getattr(self.window_ref, 'clock_info', None)
-        warn = float(getattr(self.window_ref.cfg, 'clock_warn_sec', 1.0) or 1.0)
-        text, level = clock_sync.describe(info, warn)
-        color = {'ok': theme.PALETTE['text_dim'], 'bad': theme.PALETTE['red'],
-                 'warn': theme.PALETTE['amber'],
-                 'unknown': theme.PALETTE['text_faint']}.get(level, theme.PALETTE['text_dim'])
-        if hasattr(self, 'service_button'):
-            down = bool(info and info.get('service_down'))
-            self.service_button.setVisible(down)
-        self.clock_label.setText(text)
-        self.clock_label.setStyleSheet('color: {};'.format(color))
-        self.clock_label.setToolTip(
-            '偏差取自系统时间服务（w32tm /query /status 的「相位偏移」）。\n'
-            '超过 config.ini [time] offset_warn_sec 就标红。')
-
-    def _start_clock_service(self) -> None:
-        """启动 Windows Time 服务；没管理员权限时把原因说清楚。"""
-        from core import clock_sync
-
-        ok, detail = clock_sync.ensure_service()
-        if ok:
-            if self.window_ref is not None:
-                self.window_ref.clock_info = clock_sync.probe()
-            self._refresh_clock()
-            QMessageBox.information(self, '时间服务', detail)
-        else:
-            QMessageBox.warning(self, '启动失败', detail)
-
-    def _resync_clock(self) -> None:
-        """手动校时：失败要把原因原样告诉用户（服务没开 / 没权限是两个最常见原因）。"""
-        from core import clock_sync
-
-        answer = QMessageBox.question(
-            self, '立即校时',
-            '将调用系统命令让本机时间立即与时间源同步。\n'
-            '需要 Windows Time 服务在运行，通常还需要管理员权限。\n\n继续？',
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if answer != QMessageBox.Yes:
-            return
-        ok, detail = clock_sync.resync()
-        if self.window_ref is not None:
-            self.window_ref.clock_info = clock_sync.probe()
-        self._refresh_clock()
-        if ok:
-            QMessageBox.information(self, '校时完成', detail)
-            # /nowait 只是下发命令，等几秒再读一次偏差，否则界面数字不会变
-            from PyQt5.QtCore import QTimer
-            QTimer.singleShot(3000, self._refresh_clock_after_sync)
-        else:
-            QMessageBox.warning(self, '校时失败', detail)
-
-    def _refresh_clock_after_sync(self) -> None:
-        from core import clock_sync
-        if self.window_ref is not None:
-            self.window_ref.clock_info = clock_sync.probe()
-        self._refresh_clock()
-
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
         return
 
@@ -2009,7 +1927,9 @@ class MonitorWindow(QMainWindow):
         layout.setSpacing(0)
 
         # 页面注册：按启动时勾选的设备决定建哪些页（没勾的设备页根本不存在）
-        selected = set(self.session_info.get('devices') or ALL_DEVICES)
+        # 没传设备列表（自检/离线）时按三台基础设备处理：
+        # 眼动仪、肌电这类"要显式勾选"的设备，没勾就不注册页面，导航里也不出现
+        selected = set(self.session_info.get('devices') or ('ecg', 'bracelet', 'camera'))
         # 只有这几台会真正产出数据；只勾了预留设备时，采集段允许直接跳过
         self.data_devices = [key for key in selected if key in DATA_DEVICES]
         self.page_specs: List[tuple] = []
@@ -2548,11 +2468,13 @@ class MonitorWindow(QMainWindow):
 
     # ------------------------------------------------------------- 设备准备
     def _eye_wanted(self) -> bool:
-        """登录时是否勾选了眼动仪（没传设备列表按全选处理）。"""
+        """登录时是否勾选了眼动仪。
+
+        没有设备列表（自检/离线）时按"没选"处理：眼动相关内容一律不出现，
+        避免"没勾却看到眼动卡片"这种误会。
+        """
         devices = (self.session_info or {}).get('devices')
-        if not devices:
-            return True
-        return 'eye' in tuple(devices)
+        return bool(devices) and 'eye' in tuple(devices)
 
     def connect_devices(self) -> None:
         """一键连接：启动 BLE 扫描/连接 + 打开摄像头 + 眼动仪（勾了才连）。"""

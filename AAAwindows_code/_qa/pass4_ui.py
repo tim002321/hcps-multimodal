@@ -47,7 +47,9 @@ db.commit(); db.close()
 db_path = db.db_path
 
 buffers = LiveBuffers()
-window = MonitorWindow(buffers, session_info={'db_path': db_path, 'subject': 'QA / 巡检'},
+window = MonitorWindow(buffers,
+                       session_info={'db_path': db_path, 'subject': 'QA / 巡检',
+                                     'devices': ('ecg', 'bracelet', 'camera', 'eye')},
                        config=Config())
 window.resize(1400, 880)
 window.show()

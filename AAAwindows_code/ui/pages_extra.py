@@ -394,8 +394,7 @@ class AnalysisPage(BasePage):
         ('异常情绪', 'emotion', False, '未接入：缺少情绪模型权重'),
         ('异常行为', 'behavior', False, '未接入：缺少行为模型权重'),
         ('错觉', 'illusion', False, '未接入：缺少错觉模型权重'),
-        ('生理指标分析', 'physio', True,
-         '心电 HRV + 脉搏 PPG + 皮电 GSR，规则计算，不需要模型文件'),
+        ('生理指标分析', 'physio', True, ''),
     ]
     DEFAULT_MODEL = 'physio'
 
@@ -575,7 +574,9 @@ class AnalysisPage(BasePage):
             return                                  # 建界面过程中信号会先到
         text, _key, available, hint = self._current_spec()
         if available:
-            self.model_hint.setText('{}：{}'.format(text, hint))
+            # 说明留空时不显示那行（避免只剩「生理指标分析：」半句）
+            self.model_hint.setText('{}：{}'.format(text, hint) if hint else '')
+            self.model_hint.setVisible(bool(hint))
             self.model_hint.setStyleSheet('')
         else:
             note = '{}：{}'.format(text, hint)
@@ -584,6 +585,7 @@ class AnalysisPage(BasePage):
                 # 表里那些数字不是这个模型算的
                 note += '（结果区仍是上一次分析，点「特征提取」会提示未接入）'
             self.model_hint.setText(note)
+            self.model_hint.setVisible(True)
             self.model_hint.setStyleSheet('color: #A0522D;')
         self.extract_button.setEnabled(available)
 
