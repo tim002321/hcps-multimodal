@@ -209,18 +209,34 @@ class LiveBuffers:
             self.last_packet_no = None
 
 
-class MonitorRecorder(DataRecorder):
-    """在原有「入库」之外，顺手把解析结果推给界面缓冲。
+def _ecg_samples(decoded) -> list:
+    """从解析结果里取心电原始采样序列（喂疲劳模型用）。"""
+    block = (decoded or {}).get('ECG')
+    if isinstance(block, dict):
+        for key in ('ECG', 'ecg'):
+            seq = block.get(key)
+            if seq:
+                return list(seq)
+        return []
+    return list(block) if isinstance(block, (list, tuple)) else []
 
-    只覆盖两个分流方法（心电贴 / 手环），接收模块完全不用改。
+
+class MonitorRecorder(DataRecorder):
+    """在原有「入库」之外，顺手把解析结果推给界面缓冲与疲劳模型。
+
+    覆盖两个分流方法（心电贴 / 手环）与两条眼动写入路径，
+    接收模块完全不用改。
     """
 
-    def __init__(self, storage, buffers: LiveBuffers, forwarder=None):
+    def __init__(self, storage, buffers: LiveBuffers, forwarder=None, live=None):
         super().__init__(storage)
         self.buffers = buffers
         # 422 串口转发（devices.serial_forward.SerialForwarder），没启用时为 None。
         # 旁路投递：只入队，不在这里写串口，采集线程不受影响。
         self.forwarder = forwarder
+        # 疲劳模型实时分析（analysis.physio_live.LiveAnalysis），没启用时为 None。
+        # 只在采集回调里入队，不在这里跑推理。
+        self.live = live
 
     def record(self, decoded, ts=None):               # noqa: D102 - 与父类一致
         try:
@@ -228,6 +244,7 @@ class MonitorRecorder(DataRecorder):
         finally:
             self.buffers.publish_ecg(decoded, ts)
             self._forward(TYPE_ECG, channels_of_ecg(decoded))
+            self._feed('ecg', _ecg_samples(decoded), ts)
 
     def record_bracelet(self, decoded, ts=None):      # noqa: D102
         try:
@@ -235,6 +252,31 @@ class MonitorRecorder(DataRecorder):
         finally:
             self.buffers.publish_bracelet(decoded, ts)
             self._forward(TYPE_BRACELET, channels_of_bracelet(decoded))
+            self._feed('eda', (decoded or {}).get('GSR') or [], ts)
+
+    def record_eye(self, frame, ts=None, use_device_time=False):   # noqa: D102
+        wrote = super().record_eye(frame, ts, use_device_time)
+        if wrote:
+            try:
+                self._feed('eye', frame.as_row(), ts)
+            except Exception:                         # noqa: BLE001
+                pass
+        return wrote
+
+    def record_eye_tcp(self, row, ts=None, enqueued_at=None):      # noqa: D102
+        wrote = super().record_eye_tcp(row, ts, enqueued_at)
+        if wrote:
+            self._feed('eye', row, ts)
+        return wrote
+
+    def _feed(self, kind: str, payload, ts) -> None:
+        """把一路数据喂给疲劳模型；没开分析或数据为空时什么都不做。"""
+        if self.live is None or not payload:
+            return
+        try:
+            self.live.feed(kind, payload, ts)
+        except Exception:                             # noqa: BLE001 - 分析失败不能影响采集
+            pass
 
     def _forward(self, kind: int, channels) -> None:
         """422 转发旁路：没启用就什么都不做，失败也不影响采集。"""

@@ -316,7 +316,7 @@ class RecognizePage(BasePage):
     subtitle = ''
 
     MODELS = [
-        ('fatigue', '疲劳状态', '清醒 / 轻度 / 重度'),
+        ('fatigue', '疲劳状态', '清醒 / 中度疲劳 / 重度疲劳'),
         ('emotion', '异常情绪', '正常 / 异常'),
         ('behavior', '异常行为', '正常 / 异常'),
         ('illusion', '错觉', '未检出 / 检出'),
@@ -349,10 +349,11 @@ class RecognizePage(BasePage):
         for row, (_key, name, levels) in enumerate(self.MODELS):
             self.table.setItem(row, 0, QTableWidgetItem(name))
             self.table.setItem(row, 1, QTableWidgetItem(levels))
-            self.table.setItem(row, 2, QTableWidgetItem('未接入'))
+            self.table.setItem(
+                row, 2, QTableWidgetItem('已接入' if _key == 'fatigue' else '未接入'))
         # 固定 4 行，给个贴合内容的高度，别让表格被拉伸成一整块空白
-        self.table.setMinimumHeight(theme.scaled(160))
-        self.table.setMaximumHeight(theme.scaled(220))
+        self.table.setMinimumHeight(theme.scaled(190))
+        self.table.setMaximumHeight(theme.scaled(240))
         detail.add(self.table)
         body.addWidget(detail, 3)
 
@@ -369,8 +370,33 @@ class RecognizePage(BasePage):
         self.content.addStretch(1)
 
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
-        # 模型接入后在这里刷新；当前保持 -- 与「未接入」
-        return
+        """刷新疲劳等级；其余三个模型没有实现，保持 -- 与「未接入」。"""
+        tile = self.tiles.get('fatigue')
+        if tile is None:
+            return
+        live = getattr(getattr(self, 'window_ref', None), 'fatigue_live', None)
+        if live is None:
+            tile.set_value('--', '采集时启用', theme.PALETTE['text_dim'])
+            return
+        try:
+            row, error = live.snapshot()
+        except Exception:                             # noqa: BLE001
+            return
+        if error:
+            tile.set_value('--', error[:24], theme.PALETTE['red'])
+            return
+        if not row:
+            tile.set_value('--', '等待数据', theme.PALETTE['text_dim'])
+            return
+        label = row.get('label')
+        status = row.get('status') or ''
+        if label:
+            color = {'清醒': theme.PALETTE['green'],
+                     '中度疲劳': '#E08A00',
+                     '重度疲劳': theme.PALETTE['red']}.get(label, theme.PALETTE['text_dim'])
+            tile.set_value(label, status, color)
+        else:
+            tile.set_value('--', status or '基线采集中', theme.PALETTE['text_dim'])
 
 
 # ---------------------------------------------------------------------------

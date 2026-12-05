@@ -160,6 +160,10 @@ class Config:
     # 关掉它（false）才恢复完整的哈欠判定。
     vision_face_only: bool = True
     vision_interval: float = 0.15        # 推理间隔（秒），约 6~7fps
+
+    # ---- 面部指标（eye_tool 算法）：EAR / MAR / 瞳孔，只写 face_metrics 表，不上界面 ----
+    face_metrics_enabled: bool = True
+    face_metrics_interval: float = 1 / 15   # 15Hz，跟随摄像头帧率
     vision_threshold: float = 0.5        # 张嘴概率阈值，必须用本地素材标定
     vision_yawn_min_sec: float = 1.5     # 连续张嘴多久算一次哈欠
     vision_cooldown_sec: float = 5.0     # 一次哈欠后的冷却
@@ -243,6 +247,8 @@ class Config:
             vision_enabled=cp.getboolean('vision', 'enabled', fallback=True),
             vision_face_only=cp.getboolean('vision', 'face_only', fallback=True),
             vision_interval=cp.getfloat('vision', 'interval', fallback=0.15),
+            face_metrics_enabled=cp.getboolean('face', 'enabled', fallback=True),
+            face_metrics_interval=cp.getfloat('face', 'interval', fallback=1 / 15),
             vision_threshold=cp.getfloat('vision', 'threshold', fallback=0.5),
             vision_yawn_min_sec=cp.getfloat('vision', 'yawn_min_sec', fallback=1.5),
             vision_cooldown_sec=cp.getfloat('vision', 'cooldown_sec', fallback=5.0),

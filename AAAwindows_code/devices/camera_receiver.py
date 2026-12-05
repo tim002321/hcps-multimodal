@@ -356,8 +356,8 @@ class CameraCapture(threading.Thread):
         self.actual_fps = 0.0
         self.error = ''
         # 每帧编码后的旁路回调：(jpeg, width, height, index, 时间字符串)。
-        # 用于「数据转发」把摄像头画面发到上位机；回调必须非阻塞（转发只入队）。
-        self.frame_hook: Any = None
+        # 用于「数据转发」和「面部指标」两条旁路；回调必须非阻塞（只入队）。
+        self.frame_hooks: List[Any] = []
 
     # ------------------------------------------------------------- 供界面读取
     def latest_frame(self) -> Optional[Tuple[bytes, int, str]]:
@@ -505,8 +505,7 @@ class CameraCapture(threading.Thread):
                 self.writer.submit((stamp, self.camera, self.frame_index,
                                     int(frame.shape[1]), int(frame.shape[0]), jpeg))
                 # 转发旁路：只入队不发送，出错也不影响采集与入库
-                hook = self.frame_hook
-                if hook is not None:
+                for hook in self.frame_hooks:
                     try:
                         hook(jpeg, int(frame.shape[1]), int(frame.shape[0]),
                              self.frame_index, stamp)
@@ -582,8 +581,13 @@ class CameraService:
         return self.capture.latest_frame()
 
     def set_frame_hook(self, hook) -> None:
-        """挂每帧回调（数据转发用）；传 None 摘掉。"""
-        self.capture.frame_hook = hook
+        """挂每帧回调（数据转发用）；传 None 清空全部。"""
+        self.capture.frame_hooks = [] if hook is None else [hook]
+
+    def add_frame_hook(self, hook) -> None:
+        """追加一个每帧回调（转发和面部指标各挂一个，互不覆盖）。"""
+        if hook is not None:
+            self.capture.frame_hooks.append(hook)
 
     def stats(self) -> Dict[str, Any]:
         stats = self.capture.stats()

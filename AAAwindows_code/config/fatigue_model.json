@@ -1,0 +1,290 @@
+{
+  "model_name": "疲劳状态评分（四模态·无量表）",
+  "version": "1.0.2",
+  "frozen_at": "2026-11-26",
+  "description": "逐秒 0-100 疲劳状态分：EDA + ECG + 眼动瞳孔 + 人脸(EAR/MAR/头姿)；不使用任何主观量表。",
+  "use_scales": false,
+  "input": {
+    "table": "输入/base_1hz.csv.gz",
+    "required_columns": [
+      "session",
+      "phase",
+      "utc_s",
+      "t"
+    ],
+    "meta_optional": [
+      "subject",
+      "cond",
+      "block_order",
+      "trial_id",
+      "elapsed_min"
+    ]
+  },
+  "baseline": {
+    "comment": "滚动基线：默认过去 20 分钟（可调 1–120 分钟）；短会话自动缩放",
+    "win_s": 1200,
+    "min_valid": 60,
+    "min_full": 300,
+    "hop_s": 10,
+    "z_clip": 5.0,
+    "mode": "rolling",
+    "initial_win_s": 300
+  },
+  "drift": {
+    "comment": "慢分量：30 分钟 trailing 中位，用于审计累积趋势",
+    "win_s": 1800,
+    "hop_s": 60,
+    "min_valid": 120,
+    "beta": 0.0,
+    "beta_gate": {
+      "comment": "仅当 >=2 个模态慢趋势方向=低唤醒且跨被试符号一致 >=5/6 才允许 beta>0",
+      "min_modalities": 2,
+      "min_subject_consistency": 5
+    }
+  },
+  "score_map": {
+    "comment": "s = 100*logistic((z-z0)/k)：本人基线≈30、+1SD≈57、+2SD≈80",
+    "z0": 0.75,
+    "k": 0.9
+  },
+  "nuisance": {
+    "comment": "慢分量去混淆：只用 1 分钟均值估计斜率，只扣 5 分钟慢趋势，不动快动态",
+    "enabled": true,
+    "min_minutes": 8,
+    "min_abs_r": 0.3,
+    "slow_win_s": 300,
+    "pairs": {
+      "eda_scl": "temperature",
+      "eda_scr60": "temperature",
+      "hr": "body_motion",
+      "rmssd": "body_motion",
+      "pupil": "brightness"
+    }
+  },
+  "modalities": {
+    "eda": {
+      "enabled": true,
+      "label": "皮电",
+      "w0": 0.3,
+      "w0_drift": 0.4,
+      "ramp_s": 60,
+      "q_min": 0.3,
+      "q_scale": 0.6,
+      "features": [
+        {
+          "name": "eda_scl",
+          "col": "eda_scl",
+          "dir": -1,
+          "w": 0.6,
+          "ok": "eda_ok"
+        },
+        {
+          "name": "eda_scr60",
+          "col": "eda_scr60",
+          "dir": -1,
+          "w": 0.4,
+          "ok": "eda_ok"
+        }
+      ]
+    },
+    "ecg": {
+      "enabled": true,
+      "label": "心电",
+      "w0": 0.28,
+      "w0_drift": 0.25,
+      "ramp_s": 60,
+      "q_min": 0.3,
+      "q_scale": 0.6,
+      "features": [
+        {
+          "name": "hr",
+          "col": "hr",
+          "dir": -1,
+          "w": 0.7,
+          "ok": "ecg_ok"
+        },
+        {
+          "name": "rmssd",
+          "col": "rmssd",
+          "dir": -1,
+          "w": 0.3,
+          "ok": "ecg_ok",
+          "gate": {
+            "col": "n_rr",
+            "min": 20
+          }
+        }
+      ]
+    },
+    "eye": {
+      "enabled": true,
+      "label": "眼动瞳孔",
+      "w0": 0.22,
+      "w0_drift": 0.17,
+      "ramp_s": 120,
+      "q_min": 0.3,
+      "q_scale": 0.6,
+      "features": [
+        {
+          "name": "pupil",
+          "col": "pupil",
+          "dir": -1,
+          "w": 0.7,
+          "ok": "eye_ok"
+        },
+        {
+          "name": "pupil_cv60",
+          "col": "pupil_cv60",
+          "dir": 1,
+          "w": 0.3,
+          "ok": "eye_ok"
+        }
+      ]
+    },
+    "face": {
+      "enabled": true,
+      "label": "人脸(EAR/MAR/头姿)",
+      "w0": 0.2,
+      "w0_drift": 0.18,
+      "ramp_s": 120,
+      "q_min": 0.3,
+      "q_scale": 0.6,
+      "face_w_min": 64,
+      "brightness_range": [
+        40,
+        220
+      ],
+      "features": [
+        {
+          "name": "face_perclos60",
+          "col": "face_perclos60",
+          "dir": 1,
+          "w": 0.3,
+          "ok": "face_ok"
+        },
+        {
+          "name": "face_long_close60",
+          "col": "face_long_close60",
+          "dir": 1,
+          "w": 0.15,
+          "ok": "face_ok"
+        },
+        {
+          "name": "face_microsleep60",
+          "col": "face_microsleep60",
+          "dir": 1,
+          "w": 0.1,
+          "ok": "face_ok"
+        },
+        {
+          "name": "face_yawn60",
+          "col": "face_yawn60",
+          "dir": 1,
+          "w": 0.15,
+          "ok": "face_ok"
+        },
+        {
+          "name": "face_pitch_z",
+          "col": "face_pitch_z",
+          "dir": -1,
+          "w": 0.15,
+          "ok": "face_ok"
+        },
+        {
+          "name": "face_ear_ratio",
+          "col": "face_ear_ratio",
+          "dir": -1,
+          "w": 0.15,
+          "ok": "face_ok"
+        }
+      ]
+    }
+  },
+  "reliability": {
+    "comment": "被试级可靠性：奇偶分钟拆分半信度（Spearman-Brown），设计期估计；低信度降权到下限，强负相关才归零",
+    "clip": [
+      0.5,
+      1.5
+    ],
+    "zero_below": -0.2
+  },
+  "fusion": {
+    "cap": 0.6,
+    "disagree_scale": 40.0,
+    "disagree_min": 0.4,
+    "phase_balance": false,
+    "phase_balance_win_s": 1800,
+    "phase_balance_min_s": 300
+  },
+  "smoothing": {
+    "median_s": 31,
+    "ewma_tau_s": 60,
+    "rate_up_per_min": 10.0,
+    "rate_down_per_min": 5.0
+  },
+  "levels": {
+    "mid": 40,
+    "alert": 70,
+    "hyst": 5
+  },
+  "confidence": {
+    "gate": 0.5
+  },
+  "alarm": {
+    "threshold": 70,
+    "min_duration_s": 180,
+    "min_gap_s": 600,
+    "min_confidence": 0.5
+  },
+  "elapsed_prior": {
+    "enabled": false,
+    "w": 0.0,
+    "comment": "需求里的“任务已进行时长”可选先验；默认关闭（块次序≡时长的混淆）"
+  },
+  "calibration": {
+    "fuse_scale": 0.7,
+    "comment": "融合尺度校准（单调）：把四模态平均后的 z 拉回设计单位；用全库一次性估计后冻结，只影响分级占比，不影响排序类指标"
+  },
+  "db_adapter": {
+    "enabled": true,
+    "phase": "眼动记录",
+    "min_channel_coverage": 0.3,
+    "timezone": "Asia/Shanghai",
+    "comment": "别名表内置在 db_adapter.py；这里只放开关/相位/门槛/时区"
+  },
+  "short_session": {
+    "enabled": true,
+    "min_seconds": 300,
+    "confidence_cap": 0.5,
+    "very_short_seconds": 60,
+    "confidence_cap_very_short": 0.3,
+    "drift": {
+      "win_frac": 0.5,
+      "min_win": 5,
+      "min_valid_frac": 0.17,
+      "min_valid_floor": 3
+    },
+    "baseline": {
+      "win_frac": 0.5,
+      "min_win": 10,
+      "min_valid_frac": 0.12,
+      "min_valid_floor": 3
+    },
+    "smoothing": {
+      "median_frac": 0.1,
+      "median_min": 3,
+      "tau_frac": 0.2,
+      "tau_min": 5
+    },
+    "quality": {
+      "win_frac": 0.5,
+      "min_win": 5,
+      "min_valid_floor": 1
+    }
+  },
+  "quality": {
+    "win_s": 60,
+    "min_valid": 10,
+    "comment": "覆盖度窗；短会话自适应缩短"
+  }
+}

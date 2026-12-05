@@ -81,3 +81,7 @@ AAAwindows_code/tools/eye/.eye_live_gui.json
 
 # ---- 回滚备份目录 ----
 _backup_*/
+
+# eye_tool 的推理模型（det_500m / yawn_model_80，共约 12MB）
+# 与 AAAwindows_code/models/ 下的同名文件重复，不重复入库
+eye_tool/models/*.onnx

@@ -49,3 +49,14 @@ openpyxl>=3.1
 # ---------------------------------------------------------------------------
 
 # 完整清单（含全部可选依赖、import 名与 pip 包名对照）见 requirements-all.txt
+
+# ---------------------------------------------------------------------------
+# 疲劳模型（analysis/physio_*.py）—— 可选，不装只是没有疲劳分析
+#
+# sklearn 必须与 models/全数据_生理模型.joblib 里记录的版本严格一致，
+# 加载时 physio_model.load_model() 会比对，不一致直接抛错（不会静默跑偏）。
+# 注意：装 scikit-learn 可能把 numpy 顶到 2.x，装完务必确认 numpy 仍 <2，
+# 否则 mediapipe / onnxruntime 的二进制会不兼容。
+scikit-learn==1.9.1
+pandas>=2.2,<3
+joblib>=1.4

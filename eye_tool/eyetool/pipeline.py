@@ -15,11 +15,13 @@ from .yawn import MouthClassifier, YawnDetector, mouth_geometry
 
 
 class EyePipeline:
-    def __init__(self, params):
+    def __init__(self, params, *, full_frame_iris=False):
         self.p = params
-        self.detector = Scrfd(params.detect.face_model,
-                              conf=params.detect.face_conf,
-                              providers=params.detect.providers)
+        # full_frame_iris：不做 SCRFD 人脸检测，直接对整帧跑 FaceMesh。
+        # 供主程序「疲劳监控」这类只送 ROI/全帧画面的场景复用，独立工具不走这条。
+        self.detector = None if full_frame_iris else Scrfd(
+            params.detect.face_model, conf=params.detect.face_conf,
+            providers=params.detect.providers)
         self.blink = BlinkDetector(min_duration_ms=params.blink.min_duration_ms,
                                    max_duration_ms=params.blink.max_duration_ms,
                                    merge_gap_ms=params.blink.merge_gap_ms)
@@ -43,6 +45,9 @@ class EyePipeline:
         if getattr(params.detect, 'use_iris', True):
             self.iris = IrisTracker(static=False).load()
             if not self.iris.available:
+                if full_frame_iris:
+                    raise RuntimeError(
+                        '摄像头瞳孔分析需要 MediaPipe FaceMesh：{}'.format(self.iris.error))
                 print('[眼动] 虹膜模型不可用，退回阈值法：{}'.format(self.iris.error[:120]),
                       flush=True)
                 self.iris = None
@@ -167,6 +172,18 @@ class EyePipeline:
         self._n += 1
         # 人脸位置变化慢：每隔 interval 帧检测一次，中间帧复用上一次的结果，
         # 把 1080p 下 ~20 ms 的检测开销摊薄到两帧
+        if self.detector is None:
+            # full_frame_iris：没有 SCRFD，用 FaceMesh 自带的检测器跑整帧
+            ir = self.iris.process(frame)
+            if not ir.get('ok'):
+                self.metrics.update(t, float('nan'), False)
+                return self._finish_yawn(res, frame, None, t)
+            points = ir['lm']
+            box = (*points.min(axis=0), *points.max(axis=0))
+            res.update(face_ok=True, face_box=box)
+            return self._finish_yawn(self._finish_iris(res, ir, t), frame,
+                                     {'box': box}, t, points)
+
         if self._last_face is None or self._n % self.detect_interval == 0:
             faces = self.detector.detect(frame)
             self._last_face = self.detector.largest(faces)

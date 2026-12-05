@@ -31,6 +31,7 @@ from core import media_paths as media
 from core.device_status import STATE_TEXT, DeviceStatus
 from devices.camera_receiver import CameraService
 from ui import theme
+from ui.fatigue_pages import FatiguePage
 from ui.base import BasePage, CHART_COLORS, ChannelGridPage, ac_couple
 from ui.buffers import (ECG_ACCEL_RATE, ECG_RATE, PUPIL_RATE, RESP_RATE, LiveBuffers,
                         ecg_signal_quality,
@@ -64,6 +65,8 @@ PAGE_SPECS = [
     ('playback',  '回放观看',   '回放',     'PlaybackPage',  None),
     ('recognize', '实时结果',   '状态识别', 'RecognizePage', None),
     ('analysis',  '数据分析',   '数据分析', 'AnalysisPage',  None),
+    # 疲劳分析：五路生理信号 → 清醒/中度/重度三级判定（实时或文件）
+    ('fatigue',   '疲劳分析',   '数据分析', 'FatiguePage',   None),
 ]
 
 ALL_DEVICES = ('ecg', 'bracelet', 'camera', 'emg', 'eye')
@@ -83,7 +86,7 @@ STAGE_SPECS = [
     ('回放观看', '播放选定的片段'),
     ('数据分析', '选择模型出结果'),
 ]
-STAGE_OF_KEY = {'status': 1, 'playback': 2, 'analysis': 3}
+STAGE_OF_KEY = {'status': 1, 'playback': 2, 'analysis': 3, 'fatigue': 3}
 
 
 def stage_of_key(key: str) -> int:
@@ -2128,6 +2131,10 @@ class MonitorWindow(QMainWindow):
         self.cfg = config
         self.yawn_state: Optional[YawnState] = None
         self.yawn_monitor: Optional[YawnMonitor] = None
+        # 面部指标采集线程（复用 eye_tool 的算法）：EAR/MAR/瞳孔只写库，不上界面
+        self.eye_worker = None
+        # 疲劳模型实时分析（analysis.physio_live.LiveAnalysis），采集时才有
+        self.fatigue_live = None
         # 用户的意图（勾选框状态）。None = 还没表过态，按 config 的默认值走。
         # 放在窗口上而不是页面上，是为了让「不论从哪个入口启动摄像头」都能据此
         # 决定要不要自动拉起推理线程（设备准备页、命令行、脚本都会调 start_camera）。
@@ -2171,9 +2178,18 @@ class MonitorWindow(QMainWindow):
         self.status_page = self._page_by_class('StatusPage')
         self.playback_page = self._page_by_class('PlaybackPage')
         self.analysis_page = self._page_by_class('AnalysisPage')
+        self.fatigue_page = self._page_by_class('FatiguePage')
         # 顺序必须与 STAGE_SPECS 一致：采集 / 选段 / 观看 / 分析
-        for page in (self.status_page, self.playback_page, self.analysis_page):
+        for page in (self.status_page, self.playback_page):
             self.stage_stack.addWidget(page or QWidget())
+        # 第 4 段放两个标签：常规特征分析 + 疲劳模型分析
+        self.stage4_tabs = QTabWidget()
+        self.stage4_tabs.setObjectName('StageTabs')
+        if self.analysis_page is not None:
+            self.stage4_tabs.addTab(self.analysis_page, '数据分析')
+        if self.fatigue_page is not None:
+            self.stage4_tabs.addTab(self.fatigue_page, '疲劳分析')
+        self.stage_stack.addWidget(self.stage4_tabs)
         layout.addWidget(self.stage_stack, 1)
 
         layout.addWidget(self._build_wizard_bar())
@@ -2418,6 +2434,9 @@ class MonitorWindow(QMainWindow):
                 except Exception as exc:              # noqa: BLE001
                     print('[阶段] 刷新会话列表失败：{}'.format(exc), flush=True)
         page = self.stage_stack.widget(stage)
+        # 第 4 段是标签容器，真正的页面在里面
+        if isinstance(page, QTabWidget):
+            page = page.currentWidget()
         hook = getattr(page, 'on_show', None)
         if callable(hook):
             hook()
@@ -2610,14 +2629,78 @@ class MonitorWindow(QMainWindow):
             wanted = bool(getattr(self.cfg, 'vision_enabled', True))
         if wanted:
             self.start_yawn_monitor()
+        # 面部指标（EAR/MAR/瞳孔）后台采集，只写库不上界面
+        self.start_face_metrics()
+        # 疲劳模型实时分析（五路生理信号 → 三级判定），结果逐秒写库
+        self.start_fatigue_live()
         return db_path
 
     def stop_camera(self) -> None:
         if self.camera_service is not None:
-            # 先停推理（它在读 camera_service.latest_frame），再停采集
+            # 先停推理（它们在读 camera_service.latest_frame），再停采集
+            self.stop_fatigue_live()
+            self.stop_face_metrics()
             self.stop_yawn_monitor()
             self.camera_service.stop()
             self.camera_service = None
+
+    # --------------------------------------------------- 疲劳模型（实时判定）
+    def _write_fatigue_row(self, frame: Dict[str, Any]) -> None:
+        """逐秒的模型输入 + 判定结果写进 fatigue_rows 表。"""
+        storage = getattr(getattr(self.writer, 'recorder', None), 'storage', None)
+        if storage is None:
+            return
+        sec = frame.get('second')
+        try:
+            stamp = datetime.fromtimestamp(float(sec)).strftime('%Y-%m-%d %H:%M:%S.%f')
+        except Exception:                             # noqa: BLE001
+            stamp = None
+        payload = dict(frame)
+        try:
+            self.writer.submit(
+                lambda: storage.insert('fatigue_rows', json.dumps(payload, ensure_ascii=False),
+                                       stamp))
+        except Exception:                             # noqa: BLE001
+            pass
+
+    def start_fatigue_live(self) -> bool:
+        """启动疲劳模型实时分析。模型不可用时静默跳过，不影响采集。"""
+        if self.fatigue_live is not None:
+            return True
+        try:
+            from analysis import physio_live, physio_model
+            model = physio_model.load_model()
+        except Exception as exc:                      # noqa: BLE001
+            print('[疲劳] 模型不可用，跳过实时分析：{}'.format(str(exc)[:120]), flush=True)
+            return False
+        session = str(self.session_info.get('subject') or 'session')
+        live = physio_live.LiveAnalysis(model, session, int(time.time()),
+                                        save_frame=self._write_fatigue_row)
+        self.fatigue_live = live
+        recorder = getattr(self.writer, 'recorder', None)
+        if recorder is not None:
+            recorder.live = live
+        live.start()
+        print('[疲劳] 实时分析已启动（前 300 秒建个人基线）', flush=True)
+        return True
+
+    def stop_fatigue_live(self) -> None:
+        live, self.fatigue_live = self.fatigue_live, None
+        if live is None:
+            return
+        recorder = getattr(self.writer, 'recorder', None)
+        if recorder is not None:
+            recorder.live = None
+        try:
+            live.stop()
+        except Exception:                             # noqa: BLE001
+            pass
+        row, error = live.snapshot()
+        if row:
+            print('[疲劳] 结束，最后一秒：{}'.format(
+                row.get('label') or row.get('status') or '--'), flush=True)
+        elif error:
+            print('[疲劳] 结束，未产生判定：{}'.format(error), flush=True)
 
     def _forward_camera_frame(self, jpeg, width, height, index, stamp=None) -> None:
         """摄像头每帧的回调：转给转发线程。只入队，不做任何阻塞操作。"""
@@ -2626,6 +2709,71 @@ class MonitorWindow(QMainWindow):
             return
         try:
             service.offer_camera(jpeg, width, height, index)
+        except Exception:                             # noqa: BLE001
+            pass
+
+    # --------------------------------------------------- 面部指标（只入库，不上界面）
+    def _write_face_metrics(self, payload: Dict[str, Any], stamp: str) -> None:
+        """把一帧面部指标写进会话库。走写库线程，不和其它采集抢 SQLite 锁。"""
+        storage = getattr(getattr(self.writer, 'recorder', None), 'storage', None)
+        if storage is None:
+            return
+        # 同时喂给疲劳模型：EAR / MAR 是模型五路输入里的两路
+        live = getattr(self, 'fatigue_live', None)
+        if live is not None:
+            try:
+                live.feed('face', {'ear_mean': payload.get('open_ratio'),
+                                   'mar_inner': payload.get('mouth_mar'),
+                                   'face_ok': payload.get('face_ok')}, stamp)
+            except Exception:                         # noqa: BLE001
+                pass
+        text = json.dumps(payload, ensure_ascii=False)
+        try:
+            self.writer.submit(lambda: storage.insert('face_metrics', text, stamp))
+        except Exception:                             # noqa: BLE001 - 写不进去也不能停采集
+            pass
+
+    def start_face_metrics(self) -> bool:
+        """启动面部指标线程（EAR / MAR / 瞳孔 / 眨眼），结果只写 face_metrics 表。
+
+        界面上不显示任何数值——采集页的瞳孔仍来自眼动仪，这里算的是摄像头
+        画面推出的面部几何，两路互不干扰。
+        """
+        if self.eye_worker is not None and self.eye_worker.is_alive():
+            return True
+        if self.camera_service is None:
+            return False
+        cfg = self.cfg
+        if not bool(getattr(cfg, 'face_metrics_enabled', True)):
+            return False
+        try:
+            from devices.eye_worker import EyeWorker
+        except Exception as exc:                      # noqa: BLE001 - 缺依赖不影响采集
+            print('[面部指标] 加载失败：{}'.format(exc), flush=True)
+            return False
+        interval = float(getattr(cfg, 'face_metrics_interval', 0) or 0)
+        worker = EyeWorker(self.camera_service, sink=self._write_face_metrics,
+                           table='face_metrics', interval=interval)
+        self.eye_worker = worker
+        # 队列驱动：摄像头每帧直接推给 worker，比定时取 latest_frame 准得多
+        if self.camera_service is not None:
+            self.camera_service.add_frame_hook(worker.push)
+        worker.start()
+        print('[面部指标] 已启动（帧驱动），结果写入 face_metrics', flush=True)
+        return True
+
+    def stop_face_metrics(self) -> None:
+        worker, self.eye_worker = self.eye_worker, None
+        if worker is None:
+            return
+        # 先从帧回调里摘掉，避免重复启动时同一个 worker 被挂两次
+        if self.camera_service is not None:
+            try:
+                self.camera_service.capture.frame_hooks.remove(worker.push)
+            except (AttributeError, ValueError):
+                pass
+        try:
+            worker.stop()
         except Exception:                             # noqa: BLE001
             pass
 
