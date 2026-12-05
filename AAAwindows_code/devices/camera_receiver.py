@@ -355,6 +355,9 @@ class CameraCapture(threading.Thread):
         self._frame_times = []
         self.actual_fps = 0.0
         self.error = ''
+        # 每帧编码后的旁路回调：(jpeg, width, height, index, 时间字符串)。
+        # 用于「数据转发」把摄像头画面发到上位机；回调必须非阻塞（转发只入队）。
+        self.frame_hook: Any = None
 
     # ------------------------------------------------------------- 供界面读取
     def latest_frame(self) -> Optional[Tuple[bytes, int, str]]:
@@ -501,6 +504,14 @@ class CameraCapture(threading.Thread):
                             self.actual_fps = (len(self._frame_times) - 1) / span
                 self.writer.submit((stamp, self.camera, self.frame_index,
                                     int(frame.shape[1]), int(frame.shape[0]), jpeg))
+                # 转发旁路：只入队不发送，出错也不影响采集与入库
+                hook = self.frame_hook
+                if hook is not None:
+                    try:
+                        hook(jpeg, int(frame.shape[1]), int(frame.shape[0]),
+                             self.frame_index, stamp)
+                    except Exception:                 # noqa: BLE001
+                        pass
         finally:
             try:
                 cap.release()
@@ -569,6 +580,10 @@ class CameraService:
 
     def latest_frame(self):
         return self.capture.latest_frame()
+
+    def set_frame_hook(self, hook) -> None:
+        """挂每帧回调（数据转发用）；传 None 摘掉。"""
+        self.capture.frame_hook = hook
 
     def stats(self) -> Dict[str, Any]:
         stats = self.capture.stats()

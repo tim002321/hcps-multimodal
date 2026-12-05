@@ -1,0 +1,11 @@
+把 ffmpeg.exe 放在这个文件夹里（bin\ffmpeg.exe）。
+
+下载（任选）：
+  https://www.gyan.dev/ffmpeg/builds/          ffmpeg-release-essentials.zip
+  https://github.com/BtbN/FFmpeg-Builds/releases
+
+解压后进入 ...\bin\ 目录，把 ffmpeg.exe 复制到本文件夹即可，不需要配 PATH。
+工具查找顺序：环境变量 EYE_FFMPEG → eye_tool\bin\ffmpeg.exe → PATH → 常见安装位置。
+
+也可以用 winget 安装（装完 PATH 里就有，不用往这里放）：
+    winget install ffmpeg

@@ -294,19 +294,29 @@ def main(argv: Optional[list] = None) -> int:
     # 界面上也可以随时启停（验收时要现场演示"速率可配、链路可切"，不能逼人改 ini）
     forward_holder: Dict[str, Optional[SerialForwarder]] = {'service': None}
 
-    def start_forward() -> Optional[SerialForwarder]:
+    def start_forward(host: Optional[str] = None, net_port: Optional[int] = None,
+                      hz: Optional[float] = None,
+                      link: Optional[str] = None,
+                      images: Optional[bool] = None) -> Optional[SerialForwarder]:
+        """起转发线程。参数缺省时用启动时读到的配置，界面改过的值由调用方传进来。"""
         current = forward_holder['service']
         if current is not None and current.is_alive():
             return current
         service = SerialForwarder(cfg.forward_port, baud=cfg.forward_baud,
-                                  hz=cfg.forward_hz, status=status,
-                                  link=cfg.forward_link, host=cfg.forward_host,
-                                  net_port=cfg.forward_net_port)
+                                  hz=hz if hz is not None else cfg.forward_hz,
+                                  status=status,
+                                  link=link or cfg.forward_link,
+                                  host=host or cfg.forward_host,
+                                  net_port=(net_port if net_port is not None
+                                            else cfg.forward_net_port))
+        service.send_images = (cfg.forward_images if images is None else bool(images))
         service.start()
         forward_holder['service'] = service
         recorder.forwarder = service
-        print('[转发] 已启动 {}，限速 {:g} 帧/秒'.format(service.target, cfg.forward_hz),
-              flush=True)
+        print('[转发] 已启动 {}，限速 {}，图片 {}'.format(
+            service.target,
+            '{:g} 包/秒'.format(service.hz) if service.hz > 0 else '不限速',
+            '开' if service.send_images else '关'), flush=True)
         return service
 
     def stop_forward() -> None:
@@ -316,6 +326,11 @@ def main(argv: Optional[list] = None) -> int:
             forward_holder['service'] = None
         recorder.forwarder = None
         print('[转发] 已停止', flush=True)
+
+    def apply_forward(**options) -> Optional[SerialForwarder]:
+        """界面「应用并启用」：按新参数重起（先停旧的，速率/链路/地址都能现场切）。"""
+        stop_forward()
+        return start_forward(**options)
 
     recorder = MonitorRecorder(storage, buffers)
     forwarder = start_forward() if cfg.forward_enabled else None
@@ -426,7 +441,8 @@ def main(argv: Optional[list] = None) -> int:
         eye_restart=restart_eye,
         clock_info=clock_info,
         forwarder=forwarder,
-        forward_control={'start': start_forward, 'stop': stop_forward},
+        forward_control={'start': start_forward, 'stop': stop_forward,
+                         'apply': apply_forward},
         config=cfg,
     )
     window.show()

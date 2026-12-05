@@ -319,7 +319,7 @@ class EyeTcpReceiver(threading.Thread):
                 self._check_idle()
 
     def _handle(self, obj: Dict[str, Any]) -> None:
-        received_at = time.monotonic()      # 解析+排队+写库的计时起点
+        received_at = time.perf_counter()   # 解析+排队+写库的计时起点（monotonic 只有 15.6ms 分辨率）
         row = frame_of(obj)
         with self._lock:
             self.received += 1

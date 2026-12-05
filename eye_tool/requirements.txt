@@ -1,0 +1,17 @@
+# 眼动分析工具 —— 运行依赖
+#
+# 版本是本机验证过的组合（Python 3.11 / Windows 11 / RTX 4060）。
+# numpy 必须留在 1.x：mediapipe 0.10.14 与 onnxruntime 1.19 都是按 1.x 编译的，
+# 装成 numpy 2.x 会出现 "numpy.dtype size changed" 之类的二进制不兼容报错。
+numpy==1.26.4
+opencv-python==4.11.0.86
+mediapipe==0.10.14
+onnxruntime==1.19.2
+protobuf==4.25.9
+PyQt5==5.15.11
+pyqtgraph==0.14.0
+
+# 想用 GPU 跑人脸检测（可选，模型很小，实测 GPU 与 CPU 基本持平）：
+#   先卸掉 CPU 版再装 GPU 版，且机器要有 CUDA 12.x + cuDNN 9
+#   pip uninstall onnxruntime
+#   pip install onnxruntime-gpu==1.19.2

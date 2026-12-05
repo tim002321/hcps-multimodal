@@ -19,7 +19,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QFont, QImage, QPixmap
-from PyQt5.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QFrame,
+from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
                              QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                              QMainWindow, QListWidget, QListWidgetItem, QMessageBox,
                              QPushButton, QProgressBar, QScrollArea, QSizePolicy, QSpinBox,
@@ -151,6 +151,8 @@ class PrepPage(BasePage):
 
         # ---- 网络与眼动地址：开局就在这里配，不用等到采集页 ----
         self.net_card = self._build_network_card() if self._eye_selected() else None
+        # ---- 数据转发（协议 1.2a-8）：以太网把封装后的生理数据发给上位机记录系统 ----
+        self.forward_card = self._build_forward_card()
 
         steps_card = Card('连接流程')
         self.step_labels: List[QLabel] = []
@@ -166,13 +168,14 @@ class PrepPage(BasePage):
             self.step_labels.append(line)
         steps_card.body.addLayout(steps_grid)
 
-        # 下半区左右并排：地址在左、流程在右，垂直方向省出一整块，小窗口也不用滚
+        # 下半区：上排「眼动地址 + 连接流程」并排，数据转发整行横铺（省高度、不用滚）
         bottom_row = QHBoxLayout()
         bottom_row.setSpacing(8)
         if self.net_card is not None:
             bottom_row.addWidget(self.net_card, 5)
         bottom_row.addWidget(steps_card, 4)
         self.content.addLayout(bottom_row)
+        self.content.addWidget(self.forward_card)
         self.content.addStretch(1)
 
     # ------------------------------------------------------------- 构建辅助
@@ -283,6 +286,223 @@ class PrepPage(BasePage):
         self.net_hint.setText('已保存：眼动 {}:{}'.format(
             values['eye_host'], values['eye_port']))
 
+    # ------------------------------------------------- 数据转发（协议 1.2a-8）
+    def _build_forward_card(self) -> Card:
+        """数据转发卡片：以太网把封装后的生理数据发给上位机记录系统。
+
+        链路只露 UDP / TCP 两种以太网方式（422 串口能力仍在设备层，界面不显示）。
+        速率 hz 是「每秒最多发多少包」，超出直接丢、统计里能看到丢弃数。
+        """
+        cfg = self.window_ref.cfg
+        card = Card('数据转发')
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+
+        self.forward_enable = QCheckBox('启用转发')
+        self.forward_enable.setChecked(bool(getattr(cfg, 'forward_enabled', False)))
+
+        self.forward_link_combo = QComboBox()
+        self.forward_link_combo.addItem('以太网 UDP', 'udp')
+        self.forward_link_combo.addItem('以太网 TCP', 'tcp')
+        # 配置里可能是 serial（旧默认值）：界面只露以太网，按 UDP 显示
+        index = self.forward_link_combo.findData(
+            (getattr(cfg, 'forward_link', 'udp') or 'udp').strip().lower())
+        self.forward_link_combo.setCurrentIndex(max(0, index))
+        self.forward_link_combo.setFixedWidth(theme.scaled(120))
+
+        self.forward_host_edit = QLineEdit(getattr(cfg, 'forward_host', '127.0.0.1'))
+        self.forward_host_edit.setFixedWidth(theme.scaled(150))
+        self.forward_host_edit.setPlaceholderText('上位机 IP')
+
+        self.forward_port_spin = QSpinBox()
+        self.forward_port_spin.setRange(1, 65535)
+        self.forward_port_spin.setValue(int(getattr(cfg, 'forward_net_port', 9100)))
+        self.forward_port_spin.setFixedWidth(theme.scaled(84))
+
+        self.forward_hz_spin = QSpinBox()
+        self.forward_hz_spin.setRange(1, 1000)
+        configured_hz = float(getattr(cfg, 'forward_hz', 0.0) or 0.0)
+        self.forward_hz_spin.setValue(max(1, int(round(configured_hz)) if configured_hz > 0 else 200))
+        self.forward_hz_spin.setSuffix(' 包/秒')
+        self.forward_hz_spin.setFixedWidth(theme.scaled(124))
+
+        # 实测满负荷约 152 包/秒（眼动 105 + 手环 37 + 心电 9）。
+        # 默认勾「不限速」：Windows 上 Event.wait 精度约 15.6ms，限速会把实际发送率
+        # 压到 ~70 包/秒，真实负载下队列越积越多（实测延时飙到 16 秒）。
+        self.forward_unlimited = QCheckBox('不限速')
+        self.forward_unlimited.setToolTip(
+            '不按包数限速，能发多快发多快（默认）。\n'
+            '注意：Windows 的等待精度约 15.6ms，填 50/200 这类贴着实测值的速率，\n'
+            '实际只能发出 ~70 包/秒，图收包会积压。要限速请填明显大于 152 的值。')
+        self.forward_unlimited.setChecked(configured_hz <= 0)
+        self.forward_hz_spin.setEnabled(configured_hz > 0)
+        self.forward_unlimited.toggled.connect(self._on_forward_unlimited)
+
+        # 图片只能走 TCP：640×480 JPEG 单帧 28~53KB，UDP 会被 IP 分片，丢一片整帧就废
+        self.forward_images = QCheckBox('转发图片')
+        self.forward_images.setChecked(bool(getattr(cfg, 'forward_images', True)))
+        self.forward_images.setToolTip(
+            '把摄像头画面逐帧发给上位机（约 3.4Mbps）。\n'
+            '图片帧不占「包/秒」额度，只有 TCP 链路能发。')
+        self.forward_images.toggled.connect(self._on_forward_images_toggled)
+
+        self.forward_link_combo.currentIndexChanged.connect(self._on_forward_link_changed)
+
+        # 一行排布：整行横铺，只占一条，页面不用滚动
+        grid.addWidget(self.forward_enable, 0, 0)
+        grid.addWidget(label('链路', 'CardHint'), 0, 1)
+        grid.addWidget(self.forward_link_combo, 0, 2)
+        grid.addWidget(label('目标 IP', 'CardHint'), 0, 3)
+        grid.addWidget(self.forward_host_edit, 0, 4)
+        grid.addWidget(label('端口', 'CardHint'), 0, 5)
+        grid.addWidget(self.forward_port_spin, 0, 6)
+        grid.addWidget(label('转发速率', 'CardHint'), 0, 7)
+        grid.addWidget(self.forward_hz_spin, 0, 8)
+        grid.addWidget(self.forward_unlimited, 0, 9)
+        grid.addWidget(self.forward_images, 0, 10)
+        grid.setColumnStretch(11, 1)
+        card.body.addLayout(grid)
+        card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+
+        # 初始化时按当前链路决定「转发图片」是否可用
+        self._on_forward_link_changed()
+
+        row = QHBoxLayout()
+        self.forward_apply_button = QPushButton('应用并启用')
+        self.forward_apply_button.setObjectName('Primary')
+        self.forward_apply_button.setMinimumWidth(theme.scaled(96))
+        self.forward_apply_button.clicked.connect(self._apply_forward)
+        row.addWidget(self.forward_apply_button)
+        self.forward_stop_button = QPushButton('停止')
+        self.forward_stop_button.clicked.connect(self._stop_forward)
+        row.addWidget(self.forward_stop_button)
+        self.forward_status = label('未启用', 'CardHint')
+        self.forward_status.setWordWrap(True)
+        row.addWidget(self.forward_status, 1)
+        card.body.addLayout(row)
+        return card
+
+    def _on_forward_unlimited(self, on: bool) -> None:
+        """勾「不限速」就把包/秒置灰（hz 传 0 表示不限）。"""
+        self.forward_hz_spin.setEnabled(not on)
+
+    def _on_forward_link_changed(self) -> None:
+        """图片只能走 TCP；选 UDP 时把「转发图片」置灰并提示原因。"""
+        is_tcp = (self.forward_link_combo.currentData() == 'tcp')
+        self.forward_images.setEnabled(is_tcp)
+        if not is_tcp:
+            self.forward_images.setToolTip(
+                '图片只能走 TCP：单帧 JPEG 28~53KB，UDP 一个包会被 IP 切成二十来片，'
+                '丢一片整帧就废。要用图片请把链路切到「以太网 TCP」。')
+        else:
+            self.forward_images.setToolTip(
+                '把摄像头画面逐帧发给上位机（约 3.4Mbps）。\n'
+                '图片帧不占「包/秒」额度，只有 TCP 链路能发。')
+
+    def _on_forward_images_toggled(self, on: bool) -> None:
+        """运行中改图片开关：立即作用到已启动的转发线程，不用重启。"""
+        service = getattr(self.window_ref, 'forwarder', None)
+        if service is not None:
+            service.send_images = bool(on)
+
+    def _forward_values(self) -> Dict[str, Any]:
+        unlimited = self.forward_unlimited.isChecked()
+        return {
+            'enabled': bool(self.forward_enable.isChecked()),
+            'link': self.forward_link_combo.currentData() or 'udp',
+            'host': self.forward_host_edit.text().strip(),
+            'net_port': int(self.forward_port_spin.value()),
+            'hz': 0.0 if unlimited else float(self.forward_hz_spin.value()),
+            'images': bool(self.forward_images.isChecked()),
+        }
+
+    def _apply_forward(self) -> None:
+        """保存到 config.ini 并按新参数重起转发（改速率/链路/地址立即生效）。"""
+        values = self._forward_values()
+        if not values['host']:
+            self.forward_status.setText('目标 IP 不能为空')
+            return
+        try:
+            socket.inet_aton(values['host'])
+        except OSError:
+            self.forward_status.setText('IP 格式不对：{}'.format(values['host']))
+            return
+
+        from ui import network as net
+        errors = net.save_forward(values)
+        if errors:
+            self.forward_status.setText('；'.join(errors))
+            return
+
+        # 配置是 frozen dataclass：换一个新对象给窗口，后续别处读到的都是新值
+        import dataclasses
+        self.window_ref.cfg = dataclasses.replace(
+            self.window_ref.cfg,
+            forward_enabled=True, forward_link=values['link'],
+            forward_host=values['host'], forward_net_port=values['net_port'],
+            forward_hz=values['hz'], forward_images=values['images'])
+
+        control = getattr(self.window_ref, 'forward_control', None) or {}
+        apply_cb = control.get('apply') or control.get('start')
+        if apply_cb is None:
+            self.forward_status.setText('当前环境不能启动转发（离线/测试）')
+            return
+        try:
+            service = apply_cb(host=values['host'], net_port=values['net_port'],
+                               hz=values['hz'], link=values['link'],
+                               images=values['images'])
+        except Exception as exc:                      # noqa: BLE001
+            self.forward_status.setText('启动失败：{}'.format(exc))
+            return
+        self.window_ref.forwarder = service
+        self.forward_enable.setChecked(True)
+        if service is None:
+            self.forward_status.setText('启动失败：没有拿到转发服务')
+            return
+        self._refresh_forward_status()
+
+    def _stop_forward(self) -> None:
+        control = getattr(self.window_ref, 'forward_control', None) or {}
+        stop_cb = control.get('stop')
+        if stop_cb is not None:
+            try:
+                stop_cb()
+            except Exception:                         # noqa: BLE001
+                pass
+        self.window_ref.forwarder = None
+
+        values = self._forward_values()
+        values['enabled'] = False
+        self.forward_enable.setChecked(False)
+        from ui import network as net
+        net.save_forward(values)
+        self.forward_status.setText('已停止')
+
+    def _refresh_forward_status(self) -> None:
+        """每秒刷一次：连接状态 + 已发/丢弃/错误帧数，验收时能直接讲。"""
+        service = getattr(self.window_ref, 'forwarder', None)
+        if service is None:
+            if not self.forward_status.text().startswith('已停止'):
+                self.forward_status.setText('未启用')
+            return
+        try:
+            stats = service.stats()
+        except Exception:                             # noqa: BLE001
+            return
+        state = '已连接' if stats.get('connected') else '连接中…'
+        hz = stats.get('hz') or 0
+        rate = '不限速' if hz <= 0 else '{:g} 包/秒'.format(hz)
+        text = '{} · {} · {} · 已发 {} 包 · 图片 {} 帧(丢 {}) · 丢弃 {} · 错误 {}'.format(
+            state, stats.get('target', ''), rate,
+            stats.get('sent', 0), stats.get('images_sent', 0),
+            stats.get('images_dropped', 0),
+            stats.get('dropped', 0), stats.get('errors', 0))
+        error = stats.get('last_error')
+        if error:
+            text += ' · {}'.format(error)
+        self.forward_status.setText(text)
+
     # ------------------------------------------------------------- 操作
     def on_tick(self, snapshot: Dict[str, Any]) -> None:
         return
@@ -387,6 +607,9 @@ class PrepPage(BasePage):
             label_widget.setText('{}  {}'.format(mark, text))
             label_widget.setStyleSheet('padding: 3px 4px; color: {}; font-weight: {};'
                                        .format(color, 'bold' if state == 'done' else 'normal'))
+
+        # 数据转发：连接状态 / 已发 / 丢弃 / 错误，每秒刷一次
+        self._refresh_forward_status()
 
 
 class EcgPage(ChannelGridPage):
@@ -2378,6 +2601,8 @@ class MonitorWindow(QMainWindow):
         self.camera_service = CameraService(self.camera_config, db_path=session_db,
                                             capture_factory=self.camera_factory)
         db_path = self.camera_service.start()
+        # 摄像头画面旁路给数据转发（图片走 TCP 发给上位机）；没开转发时它是空操作
+        self.camera_service.set_frame_hook(self._forward_camera_frame)
         # 摄像头一起来就拉起人脸检测（画框）。界面上已经没有开关了，
         # 三个入口（摄像头页、设备准备页、命令行）行为一致，都看 config 的 [vision] enabled。
         wanted = self.yawn_wanted
@@ -2393,6 +2618,16 @@ class MonitorWindow(QMainWindow):
             self.stop_yawn_monitor()
             self.camera_service.stop()
             self.camera_service = None
+
+    def _forward_camera_frame(self, jpeg, width, height, index, stamp=None) -> None:
+        """摄像头每帧的回调：转给转发线程。只入队，不做任何阻塞操作。"""
+        service = getattr(self, 'forwarder', None)
+        if service is None or not getattr(service, 'send_images', False):
+            return
+        try:
+            service.offer_camera(jpeg, width, height, index)
+        except Exception:                             # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------- 打哈欠检测
     def _write_yawn_event(self, event: Dict[str, Any]) -> None:

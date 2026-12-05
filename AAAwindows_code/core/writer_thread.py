@@ -78,7 +78,7 @@ class SensorWriter:
         延时举证就靠这个数（不含设备采集与无线传输）。
         """
         try:
-            self.queue.put_nowait((time.monotonic(), fn))
+            self.queue.put_nowait((time.perf_counter(), fn))
             self.stats["submitted"] += 1
         except queue.Full:
             # 队列已满：丢弃最旧任务，优先保证新数据入队
@@ -89,7 +89,7 @@ class SensorWriter:
             except queue.Empty:
                 pass
             try:
-                self.queue.put_nowait((time.monotonic(), fn))
+                self.queue.put_nowait((time.perf_counter(), fn))
                 self.stats["submitted"] += 1
             except queue.Full:
                 self.stats["dropped"] += 1
@@ -133,7 +133,7 @@ class SensorWriter:
                 try:
                     fn()
                     if stamp is not None:
-                        LATENCY.mark("writer_wait", (time.monotonic() - stamp) * 1000.0)
+                        LATENCY.mark("writer_wait", (time.perf_counter() - stamp) * 1000.0)
                     self.stats["done"] += 1
                 except Exception as e:  # 单个任务失败不影响后续任务
                     self.stats["errors"] += 1

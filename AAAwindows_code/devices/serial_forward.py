@@ -40,7 +40,13 @@ VERSION = 0x01
 TYPE_ECG = 0x01
 TYPE_BRACELET = 0x02
 TYPE_EYE = 0x03
+TYPE_CAMERA = 0x04
 TYPE_HEARTBEAT = 0x7F
+
+# 单帧载荷上限：长度字段是 uint16，超过就只能丢（一帧 640×480 JPEG 约 28~53KB，够用）
+MAX_PAYLOAD = 65535
+# 图片载荷头：宽(2) 高(2) 帧号(4) JPEG长度(4)
+CAMERA_HEAD = 12
 
 CH_ECG = 1
 CH_RESP = 2
@@ -79,14 +85,30 @@ def encode_payload(channels: Dict[int, List[float]]) -> bytes:
     return bytes(out)
 
 
-def encode_frame(kind: int, seq: int, ts_ms: int, channels: Dict[int, List[float]]) -> bytes:
-    """一帧完整报文；载荷为空时返回空字节（下游不发送空帧）。"""
-    payload = encode_payload(channels)
-    if not payload:
+def encode_camera_payload(jpeg: bytes, width: int, height: int, index: int) -> bytes:
+    """摄像头一帧 → 载荷。
+
+    JPEG 是二进制，不能塞进 float32 通道（体积翻 4 倍），所以图片帧单独一种载荷：
+        宽 uint16 | 高 uint16 | 帧号 uint32 | JPEG 长度 uint32 | JPEG 原始字节
+    """
+    if not jpeg:
+        return b''
+    return (struct.pack('<HHII', int(width) & 0xFFFF, int(height) & 0xFFFF,
+                        int(index) & 0xFFFFFFFF, len(jpeg)) + bytes(jpeg))
+
+
+def encode_frame_payload(kind: int, seq: int, ts_ms: int, payload: bytes) -> bytes:
+    """按已有载荷拼一帧（生理包与图片帧共用同一套帧头与 CRC）。"""
+    if not payload or len(payload) > MAX_PAYLOAD:
         return b''
     body = struct.pack('<BBHI', VERSION, kind & 0xFF, seq & 0xFFFF, ts_ms & 0xFFFFFFFF)
     body += struct.pack('<H', len(payload)) + payload
     return HEADER + body + struct.pack('<H', crc16(body))
+
+
+def encode_frame(kind: int, seq: int, ts_ms: int, channels: Dict[int, List[float]]) -> bytes:
+    """一帧完整报文；载荷为空时返回空字节（下游不发送空帧）。"""
+    return encode_frame_payload(kind, seq, ts_ms, encode_payload(channels))
 
 
 def decode_frame(frame: bytes) -> Optional[Dict[str, Any]]:
@@ -100,7 +122,12 @@ def decode_frame(frame: bytes) -> Optional[Dict[str, Any]]:
     length = struct.unpack('<H', body[8:10])[0]
     payload = body[10:10 + length]
     channels: Dict[int, List[float]] = {}
-    if payload:
+    image: Optional[Dict[str, Any]] = None
+    if payload and kind == TYPE_CAMERA:
+        width, height, index, size = struct.unpack('<HHII', payload[:CAMERA_HEAD])
+        image = {'width': width, 'height': height, 'index': index,
+                 'jpeg': payload[CAMERA_HEAD:CAMERA_HEAD + size]}
+    elif payload:
         count = payload[0]
         index = 1
         for _ in range(count):
@@ -109,7 +136,8 @@ def decode_frame(frame: bytes) -> Optional[Dict[str, Any]]:
             values = struct.unpack('<{}f'.format(points), payload[index:index + points * 4])
             index += points * 4
             channels[channel] = list(values)
-    return {'version': version, 'kind': kind, 'seq': seq, 'ts_ms': ts_ms, 'channels': channels}
+    return {'version': version, 'kind': kind, 'seq': seq, 'ts_ms': ts_ms,
+            'channels': channels, 'image': image}
 
 
 class FrameForwarder(threading.Thread):
@@ -146,6 +174,12 @@ class FrameForwarder(threading.Thread):
         self.last_error = ''
         self._last_send = 0.0
         self._connected = False
+        # 摄像头图片：默认跟随总开关发送；UDP 下发不了（28KB 会被 IP 分片丢），
+        # 所以只在 TCP 链路上发，UDP 时计入 images_dropped。
+        self.send_images = True
+        self.images_sent = 0
+        self.images_dropped = 0
+        self.images_skipped = 0
 
     # ------------------------------------------------------------ 采集线程调用
     def offer(self, kind: int, channels: Dict[int, List[float]],
@@ -154,12 +188,41 @@ class FrameForwarder(threading.Thread):
         if self._stop_event.is_set():
             return False
         item = (kind, channels, int(ts_ms if ts_ms is not None else time.time() * 1000),
-                time.monotonic())
+                time.perf_counter(), False)
         try:
             self.queue.put_nowait(item)
             return True
         except queue.Full:
             self.dropped += 1
+            return False
+
+    def offer_camera(self, jpeg: bytes, width: int, height: int, index: int,
+                     ts_ms: Optional[int] = None) -> bool:
+        """摄像头一帧：只在 TCP 链路上发（UDP 大包会被 IP 分片，一丢就是整帧坏）。
+
+        图片帧**不占 hz 限速额度** —— 否则 15fps 的图会挤掉眼动那 105 包/秒。
+        """
+        if self._stop_event.is_set() or not self.send_images:
+            return False
+        if self.link != 'tcp':
+            self.images_dropped += 1
+            return False
+        payload = encode_camera_payload(jpeg, width, height, index)
+        if not payload:
+            self.images_dropped += 1
+            return False
+        if len(payload) > MAX_PAYLOAD:
+            # 太大会超出帧长度字段，宁可丢也不发半帧（上位机按长度切，半帧会错位）
+            self.images_dropped += 1
+            return False
+        item = (TYPE_CAMERA, payload,
+                int(ts_ms if ts_ms is not None else time.time() * 1000),
+                time.perf_counter(), True)
+        try:
+            self.queue.put_nowait(item)
+            return True
+        except queue.Full:
+            self.images_dropped += 1
             return False
 
     @property
@@ -175,7 +238,8 @@ class FrameForwarder(threading.Thread):
                 'connected': self._connected, 'sent': self.sent,
                 'dropped': self.dropped, 'errors': self.errors,
                 'bytes': self.bytes_sent, 'queued': self.queue.qsize(),
-                'last_error': self.last_error}
+                'images_sent': self.images_sent, 'images_dropped': self.images_dropped,
+                'send_images': self.send_images, 'last_error': self.last_error}
 
     # ------------------------------------------------------------ 打开链路
     def _open(self) -> bool:
@@ -238,7 +302,7 @@ class FrameForwarder(threading.Thread):
         if self.hz <= 0:
             return
         interval = 1.0 / self.hz
-        wait = self._last_send + interval - time.monotonic()
+        wait = self._last_send + interval - time.perf_counter()
         if wait > 0:
             self._stop_event.wait(wait)
 
@@ -262,21 +326,30 @@ class FrameForwarder(threading.Thread):
                 continue
             backoff = 1.0
             try:
-                kind, channels, ts_ms, offered_at = self.queue.get(timeout=0.2)
+                kind, data, ts_ms, offered_at, is_bin = self.queue.get(timeout=0.2)
             except queue.Empty:
                 continue
-            frame = encode_frame(kind, self.seq, ts_ms, channels)
+            if is_bin:
+                frame = encode_frame_payload(kind, self.seq, ts_ms, data)
+            else:
+                frame = encode_frame(kind, self.seq, ts_ms, data)
             if not frame:
                 continue
-            self._throttle()
+            # 图片帧不占 hz 额度：摄像头帧率本来就有上限，
+            # 再让它跟 152 包/秒的生理数据抢限速，眼动会被挤掉。
+            if not is_bin:
+                self._throttle()
             try:
                 self._write(frame)
                 from core.latency import LATENCY
-                LATENCY.mark('forward', (time.monotonic() - offered_at) * 1000.0)
+                LATENCY.mark('forward', (time.perf_counter() - offered_at) * 1000.0)
                 self.seq = (self.seq + 1) & 0xFFFF
-                self.sent += 1
+                if is_bin:
+                    self.images_sent += 1
+                else:
+                    self.sent += 1
                 self.bytes_sent += len(frame)
-                self._last_send = time.monotonic()
+                self._last_send = time.perf_counter()
             except Exception as exc:                   # noqa: BLE001 - 掉线后重连
                 self.errors += 1
                 self.last_error = str(exc)

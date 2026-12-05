@@ -122,14 +122,20 @@ class Config:
     # 0.0.0.0 表示不限网卡（默认）。眼动 TCP 是主动连出，不需要它。
     local_ip: str = '0.0.0.0'
 
-    # ---- 422 串口转发（协议 1.2a-8）----
+    # ---- 数据转发（协议 1.2a-8）----
     forward_enabled: bool = False
-    forward_link: str = 'serial'      # serial / udp / tcp
+    forward_link: str = 'tcp'         # tcp（默认：图片只能走 TCP）/ udp / serial（配置文件可用）
     forward_port: str = 'COM3'
     forward_baud: int = 115200
     forward_host: str = '127.0.0.1'
     forward_net_port: int = 9100
-    forward_hz: float = 50.0
+    # 每秒最多发多少包。实测满负荷约 152 包/秒（眼动 105 + 手环 37 + 心电 9）。
+    # **默认 0 = 不限速**：Windows 上 Event.wait 的等待精度只有约 15.6ms，
+    # 限速会把实际发送率压到 ~70 包/秒，真实负载下队列越积越多（实测延时飙到 16 秒）。
+    # 需要限速时在界面上填个够大的值（≥ 负载），别用 50/200 这种贴着实测值的。
+    forward_hz: float = 0.0
+    # 摄像头图片是否一起转发（只有 TCP 链路支持：28KB 的 JPEG 走 UDP 会被 IP 分片丢）
+    forward_images: bool = True
 
     # ---- 时钟 ----
     # 本机时钟相位偏差超过这个值，界面上标红（秒）
@@ -218,12 +224,13 @@ class Config:
 
             local_ip=get('net', 'local_ip') or '0.0.0.0',
             forward_enabled=cp.getboolean('forward', 'enabled', fallback=False),
-            forward_link=(get('forward', 'link') or 'serial').strip().lower(),
+            forward_link=(get('forward', 'link') or 'tcp').strip().lower(),
             forward_port=get('forward', 'port') or 'COM3',
             forward_host=get('forward', 'host') or '127.0.0.1',
             forward_net_port=cp.getint('forward', 'net_port', fallback=9100),
             forward_baud=cp.getint('forward', 'baud', fallback=115200),
-            forward_hz=cp.getfloat('forward', 'hz', fallback=50.0),
+            forward_hz=cp.getfloat('forward', 'hz', fallback=0.0),
+            forward_images=cp.getboolean('forward', 'images', fallback=True),
 
             clock_warn_sec=cp.getfloat('time', 'offset_warn_sec', fallback=1.0),
 

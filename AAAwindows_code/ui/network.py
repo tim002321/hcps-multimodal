@@ -106,3 +106,20 @@ def with_network(cfg: Config, values: Dict[str, object]) -> Config:
         eye_tcp_host=str(values['eye_host']),
         eye_tcp_port=int(values['eye_port']),
         **extra)
+
+
+def save_forward(values: Dict[str, object], path: Optional[str] = None) -> List[str]:
+    """把数据转发参数写回 config.ini 的 [forward] 段（注释与顺序原样保留）。
+
+    `values` 形如 {'enabled': True, 'link': 'tcp', 'host': '192.0.2.10',
+                   'net_port': 9100, 'hz': 0}
+    """
+    updates = {
+        ('forward', 'enabled'): 'true' if values.get('enabled') else 'false',
+        ('forward', 'link'): str(values.get('link', 'udp')),
+        ('forward', 'host'): str(values.get('host', '127.0.0.1')),
+        ('forward', 'net_port'): str(int(values.get('net_port', 9100))),
+        ('forward', 'hz'): '{:g}'.format(float(values.get('hz', 200))),
+        ('forward', 'images'): 'true' if values.get('images') else 'false',
+    }
+    return update_ini_values(path or CONFIG_PATH, updates)

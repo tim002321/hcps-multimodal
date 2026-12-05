@@ -188,7 +188,7 @@ class SensorDB:
         from core.latency import LATENCY
 
         ts = ts or now_str()
-        started = time.monotonic()
+        started = time.perf_counter()      # 15.6ms 的 monotonic 量不出 50ms 阈值，见 latency.py
         conn = self._connect()               # 第一次写入才真正建库
         self._ensure_table(conn, table)
         conn.execute(
@@ -197,7 +197,7 @@ class SensorDB:
         )
         self._pending_rows += 1
         self._maybe_commit()
-        LATENCY.mark('db_write', (time.monotonic() - started) * 1000.0)
+        LATENCY.mark('db_write', (time.perf_counter() - started) * 1000.0)
 
     def insert_many(self, table, values, ts=None):
         """批量写入。values 为标量/dict 列表，共享同一时间戳。"""
@@ -338,7 +338,7 @@ class DataRecorder:
         if enqueued_at is not None:
             # 从收到字节到落库完成（解析 + 排队 + 写库），协议 1.2a-9 的「眼动链路」
             from core.latency import LATENCY
-            LATENCY.mark('eye_pipe', (time.monotonic() - enqueued_at) * 1000.0)
+            LATENCY.mark('eye_pipe', (time.perf_counter() - enqueued_at) * 1000.0)
         return True
 
     # ------------------------------------------------------------------
